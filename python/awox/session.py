@@ -1262,13 +1262,15 @@ class AwoXMeshSession:
                 if self._connecting_task is connecting:
                     self._connecting_task = None
 
-    async def disconnect(self) -> None:
+    async def disconnect(self, *, wait_for_cleanup: bool = False) -> None:
         """Interrupt any in-progress connect, then close the current session.
 
         No automatic reconnection or retry. Earlier queued connect() calls
         are superseded rather than silently starting after this disconnect.
         An already pending cleanup keeps running without a parallel close;
         new connect() calls remain blocked until it completes successfully.
+        Pass wait_for_cleanup=True to await pending cleanup and propagate its
+        error. Cancelling the wait leaves the cleanup running.
         """
         scope = _provision_scope.get()
         scoped_close = scope is not None and scope.session is self
@@ -1293,12 +1295,12 @@ class AwoXMeshSession:
                 cleanup = self._cleanup_task
                 if cleanup is None:
                     return
-                # Interrupting connect() must still return promptly. Its old
-                # cleanup remains guarded, including a cancellation it accepted.
-                # Do not overlap or automatically retry a pending disconnect.
+                # Pending cleanup retains ownership. The caller can wait for
+                # that same task or keep the default prompt return.
                 if connecting is not None or not cleanup.done():
-                    return
-                if cleanup.cancelled() or cleanup.exception() is not None:
+                    if not wait_for_cleanup:
+                        return
+                elif cleanup.cancelled() or cleanup.exception() is not None:
                     cleanup = self._start_connection_cleanup(self._cleanup_owner)
             # Cancelling this waiter cannot discard ownership of old resources.
             await asyncio.shield(cleanup)

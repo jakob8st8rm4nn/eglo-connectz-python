@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Add `disconnect(wait_for_cleanup=True)` to wait for pending session cleanup.
+
 ## [1.1.0] - 2026-11-27
 
 - Expose `AwoXModel.color_temperature_range_kelvin` for models with adjustable white.

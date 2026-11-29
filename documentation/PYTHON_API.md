@@ -9,6 +9,13 @@ exceptions are logged and isolated from session processing. `lamp(id)` returns a
 `broadcast()` return typed `MeshTarget`. This enables method suggestions in
 editors such as Pylance.
 
+Use `await session.disconnect(wait_for_cleanup=True)` when the caller needs
+to wait for any pending cleanup, including after interrupted setup. Cleanup
+errors propagate to the caller. Use a caller-side timeout to limit the wait.
+Cancellation leaves the cleanup running and reconnection stays blocked until
+cleanup succeeds. The default `await session.disconnect()` can return while
+cleanup of an interrupted connection attempt is still pending.
+
 ## Individual device addresses
 
 `awox.is_valid_unicast_mesh_id(value)` checks whether a value can identify an

@@ -20,7 +20,7 @@ Lighting ranges, units and fade limits are in [Lighting values](PYTHON_API.md#li
 | --- | --- |
 | `broadcast(self) -> 'MeshTarget'` | Explicit FFFF write target; never aggregates received status. |
 | `connect(self, *, timeout: 'float' = 30.0) -> 'None'` | Perform a single BLE/session/login attempt; propagate actual failures. |
-| `disconnect(self) -> 'None'` | Interrupt any in-progress connect, then close the current session. |
+| `disconnect(self, *, wait_for_cleanup: bool = False) -> None` | Interrupt any in-progress connect and close the session. Set `wait_for_cleanup=True` to also wait for pending cleanup. |
 | `get_status(self, mesh_id, zone=None)` | Return a cached lamp status while connected, subject to the age filter. |
 | `group(self, destination: 'int') -> 'MeshTarget'` | Explicit non-lamp target; address classification is caller-owned. |
 | `lamp(self, mesh_id: 'int') -> 'Lamp'` | Return a target for an individually registered mesh ID. |

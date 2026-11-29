@@ -504,6 +504,51 @@ class SetupFailures(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(t.writes), 1)
         await mesh.disconnect()
 
+    async def test_disconnect_can_wait_for_abandoned_setup_cleanup(self):
+        for failure in (False, True):
+            with self.subTest(cleanup_fails=failure):
+                release = asyncio.Event()
+                transport = FakeTransport()
+
+                async def factory():
+                    try:
+                        await release.wait()
+                    except asyncio.CancelledError:
+                        await release.wait()
+                    return transport
+
+                async def close():
+                    if failure:
+                        raise OSError("late cleanup failed")
+                    transport.disconnects += 1
+
+                transport.disconnect = close
+                mesh = AwoXMeshSession(factory, CREDS)
+                with self.assertRaises(asyncio.TimeoutError):
+                    await mesh.connect(timeout=.01)
+                await asyncio.wait_for(mesh.disconnect(), timeout=1)
+                waiter = asyncio.create_task(mesh.disconnect(wait_for_cleanup=True))
+                await asyncio.sleep(0)
+                self.assertFalse(waiter.done())
+                waiter.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await waiter
+                with self.assertRaisesRegex(ConnectionLost, "cleanup is still pending"):
+                    await mesh.connect()
+                waiter = asyncio.create_task(mesh.disconnect(wait_for_cleanup=True))
+                await asyncio.sleep(0)
+                self.assertFalse(waiter.done())
+                release.set()
+                if failure:
+                    with self.assertRaisesRegex(OSError, "late cleanup failed"):
+                        await asyncio.wait_for(waiter, timeout=1)
+                    with self.assertRaisesRegex(ConnectionLost, "cleanup failed"):
+                        await mesh.connect()
+                else:
+                    await asyncio.wait_for(waiter, timeout=1)
+                    self.assertEqual(transport.disconnects, 1)
+                self.assertEqual(transport.writes, [])
+
     async def test_late_factory_result_closed_and_never_logged_in(self):
         release = asyncio.Event()
         t = FakeTransport()
