@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-11-29
+
 - Add `disconnect(wait_for_cleanup=True)` to wait for pending session cleanup.
 
 ## [1.1.0] - 2026-11-27
