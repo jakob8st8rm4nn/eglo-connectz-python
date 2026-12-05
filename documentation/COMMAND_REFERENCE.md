@@ -59,7 +59,7 @@ Lighting ranges, units and fade limits are in [Lighting values](PYTHON_API.md#li
 | `set_power_cut_mode(self, destination, mode, scene=None, *, timeout: 'float' = 5.0) -> 'power_cut.PowerCutSetResponse \| None'` | Write 0x42, await the matching ACK and return its decoded result. |
 | `set_presence_simulator(self, destination, settings, *, timeout: 'float' = 15.0) -> 'presence.PresenceSetResponse \| None'` | One original 0x3B configuration write; no automatic recovery. |
 | `set_program(self, destination, settings, *, timeout: 'float' = 15.0)` | Write exactly one APK 0x33 program routine 3, no hidden automation. |
-| `set_quiet_mode(self, destination, *, action, enabled, parameter=30)` | Send one quiet-mode command. A 0x40 notification is not a correlated ACK. |
+| `set_quiet_mode(self, destination, *, action, enabled, parameter=30)` | Send one Quiet Mode command. When enabling, `parameter` is the duration in seconds. A 0x40 notification is not a correlated ACK. |
 | `set_schedule_part(self, destination, part) -> 'None'` | One raw 0x33 schedule write; the caller owns any follow-up. |
 | `set_time(self, unix_milliseconds, offset_seconds)` | Explicit one-shot APK 0x30 time write for this MESH SESSION. |
 | `set_time_with_timezone(self, unix_milliseconds, posix_rule, *, timeout: 'float' = 5.0) -> 'clock.Time29Ack \| None'` | Send 0x29 and wait for the APK status, but never sync 0x30 automatically. |

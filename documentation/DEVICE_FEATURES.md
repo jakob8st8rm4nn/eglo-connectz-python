@@ -9,16 +9,25 @@ the APK's quantization and fixed encoded field; no additional meaning is
 inferred. Read/edit/write is not necessarily a byte-preserving firmware backup.
 Replies lack an individual source address, so concurrent reads are ambiguous.
 
-## Dual-zone and Quiet Mode
+## Dual-zone
 
 `lighting.dual_zone_*` emits the original special layout; zone and raw state
 are explicit fields. The high-level `set_dual_zone_power()` accepts a
 boolean `enabled` value. The frame builder also accepts raw state 2, whose
 behavior is unspecified.
-Quiet Mode accepts its explicit action, enabled bit and raw parameter.
-The session exposes the last raw signed result bytes, not a reliable addressed
-device confirmation. These layouts are APK-backed, not hardware-proven on every
-registered model.
+
+## Quiet Mode
+
+AwoX HomeControl enables Quiet Mode for 30 seconds when the group controls open,
+renews it every 10 seconds, and disables it when the group controls close.
+
+When Quiet Mode expires or is explicitly disabled, the gateway can report its
+current lamp status. Group commands and status requests remain available while
+Quiet Mode is active.
+
+`set_quiet_mode()` sends one command. With `enabled=True`, `parameter`
+specifies the duration in seconds. Call the method again to renew the duration,
+or pass `enabled=False` to end it early.
 
 ## Stored light settings and routines
 

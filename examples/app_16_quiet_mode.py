@@ -1,10 +1,13 @@
 """Send one explicitly configured Quiet Mode command (0x40).
 
-Choose QUIET_TARGET before running. Actions 1/2 follow the APK's group/HOME
-contexts; the unit of parameter 30 and its physical effect remain unverified.
-This example sends one write, without the App's ten-second renewal timer.
-A received result cannot be linked to a particular request or target, so it
-does not establish that the requested device changed state.
+Choose QUIET_TARGET before running. Action 1 is for a regular group and
+action 2 is for the app's HOME context. When enabling, QUIET_PARAMETER sets
+the duration in seconds.
+
+This example sends a single command. AwoX HomeControl renews Quiet Mode
+every 10 seconds while the group controls are open. At expiry or explicit
+disable, the gateway can emit a normal lamp status notification. The session
+does not correlate 0x40 notifications with individual writes.
 """
 
 import asyncio
@@ -20,7 +23,7 @@ GATEWAY_MAC = ""           # Bluetooth MAC of a device in this mesh
 QUIET_TARGET = 0            # Set a real address (for example an existing group).
 QUIET_ACTION = 1            # APK action 1 (non-HOME group) or 2 (HOME context).
 QUIET_ENABLED = True        # Change to False to send a disable instead.
-QUIET_PARAMETER = 30        # APK caller's raw byte value; unit is unknown.
+QUIET_PARAMETER = 30        # Duration in seconds when enabling Quiet Mode.
 
 
 async def main():

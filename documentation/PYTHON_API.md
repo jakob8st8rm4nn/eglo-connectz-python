@@ -353,7 +353,7 @@ where shown. No command is retried automatically.
 | `set_presence_simulator()` | One 0x3B config write | Addressed 0x3B, routine 1 | `PresenceSetResponse` / `None` on timeout |
 | `write_presence_simulator()` | One 0x3B config write | None | `None` after write |
 | `set_pir_settings()` | One unaddressed 0x11 config write | None | `None` after write |
-| `set_quiet_mode()` | One 0x40 write | None (0x40 observations are not causally matched) | `None` after write |
+| `set_quiet_mode()` | One 0x40 write. When enabling, `parameter` is the duration in seconds. | None (0x40 notifications are not matched to individual writes) | `None` after write |
 | `set_time()` | One 0x30 clock write | None | `None` after write |
 | `set_time_with_timezone()` | One 0x29 time-rule write | 0x29 | `Time29Ack` / `None` on timeout |
 | `write_time_with_timezone()` | One 0x29 time-rule write | None | `None` after write |
