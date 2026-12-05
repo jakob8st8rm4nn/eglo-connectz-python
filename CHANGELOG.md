@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.3.1] - 2026-12-05
 
 - Report a color temperature range of 2700-6500 K for EGLO-ZM-TW lamps.
 

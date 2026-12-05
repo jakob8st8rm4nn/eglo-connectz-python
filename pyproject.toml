@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eglo-connectz-python"
-version = "1.3.0"
+version = "1.3.1"
 description = "Unofficial Python library for controlling EGLO connect.z devices over Bluetooth via ESPHome proxies or a local Linux adapter."
 readme = "README.md"
 license = "MIT"
