@@ -22,8 +22,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
-      - name: Install actual optional ESPHome dependencies
-        run: python -m pip install '.[esphome]' pytest
+      - name: Install actual optional Bluetooth dependencies
+        run: python -m pip install '.[esphome,bluez]' pytest
       - name: Verify the optional packages were actually installed
         run: python -c "import bleak_esphome, habluetooth, bleak"
       - name: Record resolved dependency versions
@@ -31,7 +31,15 @@ jobs:
           python -m pip freeze > esphome-resolved-versions.txt
           python -m pip show bleak-esphome habluetooth bleak
       - name: Exercise installed ESPHome interfaces (no hardware)
-        run: python -m pytest -q tests/test_esphome_installed_dependencies.py
+        run: >-
+          python -m pytest -q
+          tests/test_esphome_installed_dependencies.py
+          tests/test_bluez_transport.py
+          tests/test_bluetooth_execution_review.py
+          tests/test_bluetooth_lifecycle_consolidated.py
+          tests/test_esphome_no_cccd_transport.py
+          tests/test_bounded_gatt_cleanup.py
+          tests/test_proxy_api_start_cancellation.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:

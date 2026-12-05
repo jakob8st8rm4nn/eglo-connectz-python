@@ -1,6 +1,22 @@
 # Changelog
 
-## [Unreleased]
+## [1.3.0] - 2026-12-05
+
+- Add `BleakGattTransport` for local Linux Bluetooth and ESPHome clients. The Linux path handles the mislabeled notification descriptor and allows Bleak to finish its internal connection recovery.
+- Expose the negotiated ATT MTU through `get_mtu_size()` on both transports.
+- Consolidate the BLE connection and notification lifecycle across ESPHome and
+  BlueZ. Retain one owner through failed or delayed cleanup and invalidate lost
+  links before dispatching application callbacks.
+- Avoid repeated cancellation of pending GATT and native BlueZ tasks; preserve
+  the ESPHome registration lock across backend registry replacement. Preserve
+  caller cancellation during BlueZ route, MTU and HCI operations, and release
+  both HCI callbacks when notifications stop.
+- Reject stale direct GATT results and clean up late standalone proxy startup
+  failures without affecting a new proxy context.
+- Validate the selected ESPHome backend before native Connect and skip local HA
+  candidates before they reserve a slot.
+- Update status caches before dispatching callbacks. Expire reply windows before
+  checking for overlap and invalidate pending receipts on logical link loss.
 
 ## [1.2.0] - 2026-11-29
 

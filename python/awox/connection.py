@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 from typing import Callable
+from ._bleak_client import _BleakClientTransport
 from ._validation import _valid_timeout
 from .authentication import Credentials, login_request, derive_session_key
 from .frames import (
@@ -22,7 +23,11 @@ from .transport import (
     GattTransport,
     MissingCharacteristic,
     OperationKind,
+    _REQUIRED_MESH_CHARACTERISTICS,
     _observe_task_result,
+    _require_cleanup_success,
+    _result_before_deadline,
+    _wait_for_tasks_until,
 )
 
 
@@ -60,8 +65,8 @@ class MeshConnection:
         self._disconnect_seen = False
         self._disconnect_observer: Callable[[], None] | None = None
         self._lock = asyncio.Lock()
-        self._connecting_task: asyncio.Task | None = None
-        self._connect_setup_pending = False
+        # Only the native setup phase needs cancellation of its caller.
+        self._setup_caller: asyncio.Task | None = None
         self._disconnect_serial = 0
         self._setup_cleanup: asyncio.Task | None = None
 
@@ -84,22 +89,16 @@ class MeshConnection:
 
     async def _await_setup(self, awaitable):
         """Bound setup even when a backend suppresses cancellation."""
-        deadline = asyncio.get_running_loop().time() + self._connect_timeout
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._connect_timeout
         task = asyncio.create_task(awaitable)
         try:
-            done, _ = await asyncio.wait({task}, timeout=self._connect_timeout)
-            if not done:
-                raise asyncio.TimeoutError("mesh connection setup timed out")
-            result = task.result()
-            if asyncio.get_running_loop().time() >= deadline:
-                raise asyncio.TimeoutError("mesh connection setup timed out")
-            return result
+            return await _result_before_deadline(task, deadline, "mesh connection setup timed out")
         except BaseException:
             if task.done():
                 # Caller cancellation can coincide with a completed backend
                 # failure. Observe it without replacing the caller's exception.
-                if not task.cancelled():
-                    task.exception()
+                _observe_task_result(task)
                 raise  # No late backend work remains; connect() closes below.
             task.cancel()
 
@@ -121,39 +120,31 @@ class MeshConnection:
         async with self._lock:
             if requested_serial != self._disconnect_serial:
                 raise ConnectionLost("mesh connection attempt superseded by disconnect")
-            if self._setup_cleanup is not None:
-                if not self._setup_cleanup.done():
-                    raise ConnectionLost(
-                        "previous connection setup cleanup is still pending"
-                    )
-                if (
-                    self._setup_cleanup.cancelled()
-                    or self._setup_cleanup.exception() is not None
-                ):
-                    raise ConnectionLost("previous connection setup cleanup failed")
+            _require_cleanup_success(self._setup_cleanup, "connection setup cleanup")
             if self.login_accepted:
                 return
-            connecting = asyncio.current_task()
-            self._connecting_task = connecting
             self._session_key = None
-            self._disconnect_seen = False
+            self._ready = self._disconnect_seen = False
             try:
                 # Only the transport/service-discovery phase needs caller-task
                 # cancellation. Once GATT operations start, channel.invalidate()
                 # supplies the established ConnectionLost error semantics.
-                self._connect_setup_pending = True
+                self._setup_caller = asyncio.current_task()
                 try:
                     await self._await_setup(self.channel.connect(self._on_disconnect))
                     services = await self._await_setup(
                         self.channel.transport.discover_services()
                     )
                 finally:
-                    self._connect_setup_pending = False
-                present = services.get(SERVICE_UUID, frozenset())
-                if not {PAIR_UUID, COMMAND_UUID, NOTIFY_UUID}.issubset(present):
+                    self._setup_caller = None
+                present = services.get(SERVICE_UUID, ())
+                if not _REQUIRED_MESH_CHARACTERISTICS.issubset(present):
                     raise MissingCharacteristic(
                         "AwoX mesh pair/command/notify characteristics not found"
                     )
+                transport = self.channel.transport
+                if isinstance(transport, _BleakClientTransport):
+                    transport._validate_mesh_targets()
                 random = self._random_bytes(8)
                 if not isinstance(random, (bytes, bytearray, memoryview)):
                     raise TypeError("random_bytes must return a bytes-like buffer")
@@ -195,9 +186,6 @@ class MeshConnection:
                 except Exception:
                     pass
                 raise
-            finally:
-                if self._connecting_task is connecting:
-                    self._connecting_task = None
 
     def decode_received(self, packet: bytes) -> ExtendedNotification:
         """Decode one notification for this active mesh session in memory.
@@ -205,22 +193,19 @@ class MeshConnection:
         Decryption is not an authenticity proof; the caller must validate the
         notification kind, layout and individual-device identity.
         """
-        if not self.login_accepted:
+        key = self._session_key
+        if key is None or not self.login_accepted:
             raise ConnectionLost("AwoX mesh session is not active")
-        return decode_notification(self._session_key, packet)
+        return decode_notification(key, packet)
 
     async def _write_command_packet(
         self, packet: bytes, *, before_write: Callable[[], None] | None = None
     ) -> None:
         """Write once under the caller's session lock; preserve hook/error semantics."""
-        try:
-            operation = GattOperation(OperationKind.WRITE, COMMAND_UUID, packet, True)
-            await self.channel.execute(operation, before_write=before_write)
-        except BaseException:
-            # Local before_write failures leave the GATT channel intact.
-            if not self.channel.active:
-                self._on_disconnect()
-            raise
+        await self._execute_gatt(
+            GattOperation(OperationKind.WRITE, COMMAND_UUID, packet, True),
+            before_write=before_write,
+        )
 
     async def disconnect(self) -> None:
         # Invalidate the generation *before* waiting for the session lock.
@@ -233,15 +218,25 @@ class MeshConnection:
         self._ready = False
         self._session_key = None
         self.channel.invalidate()
-        connecting = self._connecting_task
-        if (
-            connecting is not None
-            and connecting is not asyncio.current_task()
-            and self._connect_setup_pending
-        ):
+        connecting = self._setup_caller
+        if connecting is not None and connecting is not asyncio.current_task():
+            self._setup_caller = None  # Do not cancel the same setup caller twice.
             connecting.cancel()
+        # A backend write may ignore cancellation while holding the mesh
+        # operation lock. Start link teardown before waiting for that lock.
+        await self.channel.close()
         async with self._lock:
-            await self.channel.close()
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + self.channel.operation_timeout
+            setup = self._setup_cleanup
+            pending_setup = setup if setup is not None and not setup.done() else None
+            await self.channel._wait_for_worker_cleanup(deadline)
+            if pending_setup is not None:
+                await _wait_for_tasks_until(
+                    {pending_setup}, deadline,
+                    "mesh connection cleanup is still pending",
+                )
+                pending_setup.result()
             # A successful explicit close supersedes a completed setup
             # cleanup failure. Never release a still-running or cancelled
             # cleanup, whose abandoned backend may not have finished.
@@ -272,20 +267,25 @@ class MeshConnection:
                 return
             self._on_notification(notification)
 
+    def _require_generation(self, generation, message):
+        if not self.connected or generation != self.channel.generation:
+            raise ConnectionLost(message)
+
     async def send_frame(self, frame, *, before_write=None) -> None:
         """Encrypt at send time and perform one response=True GATT write."""
         generation = self.channel.generation
         async with self._lock:
-            if not self.connected or generation != self.channel.generation:
-                raise ConnectionLost("frame belongs to an inactive connection")
+            self._require_generation(generation, "frame belongs to an inactive connection")
             await self._write_command_packet(
                 frame.encrypt(self._session_key), before_write=before_write
             )
 
-    async def _pair_operation(self, operation):
-        """Keep Pair read/write failures consistent with normal frame writes."""
+    async def _execute_gatt(self, operation, *, before_write=None):
+        """Apply the same link-loss handling to frame and Pair operations."""
         try:
-            return await self.channel.execute(operation)
+            return await self.channel.execute(
+                operation, before_write=before_write, _on_loss=self._on_disconnect
+            )
         except BaseException:
             if not self.channel.active:
                 self._on_disconnect()
@@ -299,12 +299,12 @@ class MeshConnection:
         name, password = _padded_credential(name), _padded_credential(password)
         generation = self.channel.generation
         async with self._lock:
-            if not self.connected or generation != self.channel.generation:
-                raise ConnectionLost(
-                    "credentials write belongs to an inactive connection"
-                )
-            for packet in network_update_packets(self._session_key, name, password):
-                await self._pair_operation(
+            self._require_generation(generation, "credentials write belongs to an inactive connection")
+            key = self._session_key
+            if key is None:
+                raise ConnectionLost("credentials write belongs to an inactive connection")
+            for packet in network_update_packets(key, name, password):
+                await self._execute_gatt(
                     GattOperation(OperationKind.WRITE, PAIR_UUID, packet, True)
                 )
 
@@ -312,8 +312,7 @@ class MeshConnection:
         """Read the actual Pair characteristic, with no follow-up writes."""
         generation = self.channel.generation
         async with self._lock:
-            if not self.connected or generation != self.channel.generation:
-                raise ConnectionLost("pair read belongs to an inactive connection")
-            return await self._pair_operation(
+            self._require_generation(generation, "pair read belongs to an inactive connection")
+            return await self._execute_gatt(
                 GattOperation(OperationKind.READ, PAIR_UUID)
             )

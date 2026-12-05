@@ -6,7 +6,9 @@ import asyncio
 import unittest
 from types import SimpleNamespace
 
+from _bleak_test_support import seed_client, active_notify_handle
 from awox.esphome_transport import ESPHomeNoCCCDTransport
+from awox.transport import ConnectionLost
 from awox.frames import NOTIFY_UUID, SERVICE_UUID
 
 
@@ -52,93 +54,97 @@ class FakeClient:
         self.services = [SimpleNamespace(
             uuid=SERVICE_UUID, characteristics=[self.characteristic])]
 
+    async def disconnect(self):
+        self.is_connected = False
+
 
 class NonCooperativeNotifyTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.client = FakeClient()
         self.transport = ESPHomeNoCCCDTransport(
             SimpleNamespace(address='test'), backend_type=SlowBackend)
-        self.transport._client = self.client
+        seed_client(self.transport, self.client)
         self.transport._characteristics[NOTIFY_UUID] = self.client.characteristic
 
-    async def _wait_for_cleanup(self, *, expect_stop):
-        backend = self.client._backend
-        for _ in range(40):
-            if backend.removes and (not expect_stop or backend.stops):
-                break
-            await asyncio.sleep(0)
-        self.assertEqual(backend.removes, 1)
-        self.assertEqual(backend.stops, int(expect_stop))
-
-    async def test_cancelled_subscription_must_not_become_active(self):
-        delivered = []
-        task = asyncio.create_task(self.transport.start_notify(
-            NOTIFY_UUID, delivered.append))
-        backend = self.client._backend
-        try:
-            await asyncio.wait_for(backend.started.wait(), 1)
-            task.cancel()
-            await asyncio.sleep(0)
-            backend.release.set()
-            with self.assertRaises(asyncio.CancelledError):
-                await asyncio.wait_for(task, 1)
-            await self._wait_for_cleanup(expect_stop=True)
-            self.assertIsNone(self.transport._active_notify)
-            backend.callbacks[0](18, b'late')
-            await asyncio.sleep(0)
-            await asyncio.sleep(0)
-            self.assertEqual(delivered, [])
-        finally:
-            backend.release.set()
-
-    async def test_late_old_completion_cannot_stop_new_subscription(self):
-        backend = self.client._backend
-        backend.immediate_replacement = True
-        old = asyncio.create_task(self.transport.start_notify(NOTIFY_UUID, lambda _: None))
+    async def test_cancelled_subscription_cannot_overlap_next_client_on_same_handle(self):
+        old_client = self.client
+        backend = old_client._backend
+        old_received = []
+        old = asyncio.create_task(self.transport.start_notify(NOTIFY_UUID, old_received.append))
         try:
             await asyncio.wait_for(backend.started.wait(), 1)
             old.cancel()
-            await asyncio.sleep(0)
             with self.assertRaises(asyncio.CancelledError):
-                await asyncio.wait_for(old, 1)
-            # The first backend request remains unfinished. A subsequent
-            # registration can succeed without waiting for its stale result.
+                await old
+            with self.assertRaisesRegex(ConnectionLost, "requires disconnect"):
+                await self.transport.start_notify(NOTIFY_UUID, lambda _: None)
+            self.assertEqual(len(backend.callbacks), 1)
+            self.assertFalse(backend.cancel_seen.is_set())
+
+            disconnect = asyncio.create_task(self.transport.disconnect())
+            await asyncio.sleep(0)
+            self.assertFalse(old_client.is_connected)
+            self.assertFalse(disconnect.done())
+            with self.assertRaisesRegex(ConnectionLost, "cleanup is still pending"):
+                await self.transport.connect(lambda _: None)
+            other_client = FakeClient()
+            other_client._backend.release.set()
+            other = ESPHomeNoCCCDTransport(
+                self.transport.device, backend_type=SlowBackend
+            )
+            seed_client(other, other_client)
+            await other.discover_services()
+            try:
+                await other.start_notify(NOTIFY_UUID, lambda _: None)
+                self.assertIn(18, other_client._backend._notify_cancels)
+            finally:
+                await other.disconnect()
+
+            backend.release.set()
+            await asyncio.wait_for(disconnect, 1)
+            self.assertEqual((backend.removes, backend.stops), (1, 0))
+
+            # A different Bleak client on the same proxy, lamp and GATT handle.
+            new_client = FakeClient()
+            new_client._backend = backend
+            self.transport._factory = lambda *args, **kwargs: new_client
+            async def connect():
+                new_client.is_connected = True
+            new_client.connect = connect
+            await self.transport.connect(lambda _: None)
+            await self.transport.discover_services()
             received = []
             await self.transport.start_notify(NOTIFY_UUID, received.append)
-            self.assertEqual(self.transport._active_notify, 18)
-            backend.release.set()
-            await self._wait_for_cleanup(expect_stop=False)
-            self.assertIn(18, backend._notify_cancels)
-            self.assertEqual(self.transport._active_notify, 18)
             backend.callbacks[0](18, b'old')
             backend.callbacks[1](18, b'new')
             await asyncio.sleep(0)
-            await asyncio.sleep(0)
             self.assertEqual(received, [b'new'])
+            self.assertEqual(old_received, [])
+            self.assertEqual(backend.stops, 0)
         finally:
             backend.release.set()
+            await asyncio.gather(old, return_exceptions=True)
+            await self.transport.disconnect()
 
-    async def test_timeout_is_enforced_even_if_backend_suppresses_cancellation(self):
-        # start_notify uses the supplied subscribe timeout + 2 s of margin.
-        self.transport._subscribe_timeout = 0.02
+    async def test_timeout_keeps_owner_until_local_callback_can_be_removed(self):
+        self.transport._esphome._subscribe_timeout = 0.02
         backend = self.client._backend
         task = asyncio.create_task(self.transport.start_notify(NOTIFY_UUID, lambda _: None))
         try:
             await asyncio.wait_for(backend.started.wait(), 1)
             with self.assertRaises(asyncio.TimeoutError):
                 await asyncio.wait_for(task, 2.7)
-            self.assertTrue(backend.cancel_seen.is_set())
-            self.assertIsNone(self.transport._active_notify)
+            self.assertFalse(backend.cancel_seen.is_set())
+            self.assertIsNone(active_notify_handle(self.transport))
+            with self.assertRaisesRegex(asyncio.TimeoutError, "cleanup is still pending"):
+                await self.transport.disconnect()
+            self.assertIsNone(self.transport._client)
+            self.assertIs(self.transport._owner.client, self.client)
         finally:
             backend.release.set()
-            if not task.done():
-                task.cancel()
-                try:
-                    await task
-                except BaseException:
-                    pass
-        await self._wait_for_cleanup(expect_stop=True)
-        self.assertIsNone(self.transport._active_notify)
+            await asyncio.gather(task, return_exceptions=True)
+            await self.transport.disconnect()
+        self.assertEqual((backend.removes, backend.stops), (1, 0))
 
 
 if __name__ == '__main__':

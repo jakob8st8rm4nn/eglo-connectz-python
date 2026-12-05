@@ -10,16 +10,18 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-import math
 import time
 from dataclasses import replace
 from types import MappingProxyType
 from typing import Callable, Mapping
 
-from ._validation import _valid_timeout
+from ._validation import _valid_timeout, _valid_observation_timestamp
 from .advertisements import AdvertisementRecord
 from .esphome_transport import ESPHomeNoCCCDTransport
-from .transport import DiscoveredDevice, _observe_task_result
+from .transport import (
+    DiscoveredDevice, _observe_task_result, _result_before_deadline,
+    _task_failed, _wait_for_tasks,
+)
 
 _LOG = logging.getLogger(__name__)
 _active_proxy = None
@@ -56,8 +58,7 @@ class ESPHomeProxy:
         self._bluetooth = None
         self._bluetooth_setup: asyncio.Future[None] | None = None
         self._previous_bluetooth_manager = None
-        self._backend_type = None
-        self._client_type = None
+        self._client_types = None  # (wrapper type, native backend type) when ready
         # Invalidate callbacks that were queued by a closed/replaced proxy.
         self._advertisement_epoch = 0
         # One cache owns each accepted record together with its RSSI/metadata.
@@ -121,53 +122,45 @@ class ESPHomeProxy:
             return None
         return DiscoveredDevice(info.device, info.address, info.rssi, parsed)
 
-    def _save_observation(self, observation: DiscoveredDevice) -> bool:
+    def _save_observation(self, observation: DiscoveredDevice, *, publish=False) -> None:
+        """Cache an accepted record; publish only real advertisement events."""
         address = observation.address.upper()
-        previous_observation = self._latest_observations.get(address)
-        previous = (
-            previous_observation.advertisement
-            if previous_observation is not None
-            else None
-        )
-        fresh = observation.advertisement
-        seen = fresh.received_monotonic
-        if seen is not None and (
-            type(seen) not in (int, float)
-            or (type(seen) is float and not math.isfinite(seen))
-        ):
-            fresh = replace(fresh, received_monotonic=None)
-            observation = replace(observation, advertisement=fresh)
+        previous = self._latest_observations.get(address)
+        seen = observation.advertisement.received_monotonic
+        if seen is not None and not _valid_observation_timestamp(seen):
+            seen = None
+            observation = replace(observation, advertisement=replace(
+                observation.advertisement, received_monotonic=seen
+            ))
         # A stale cache snapshot/event must not overwrite newer data or
         # be dispatched as a fresh observation to application callbacks.
         # Equal timestamps remain valid: repeated advertisements can carry
         # changed RSSI even when their packet content is unchanged.
-        if (
-            previous is not None
-            and previous.received_monotonic is not None
-            and (
-                fresh.received_monotonic is None
-                or fresh.received_monotonic < previous.received_monotonic
-            )
-        ):
-            return False
+        if previous is not None:
+            previous_seen = previous.advertisement.received_monotonic
+            if previous_seen is not None and (seen is None or seen < previous_seen):
+                return
         self._latest_observations[address] = observation
-        return True
+        if publish:
+            epoch, bluetooth = self._advertisement_epoch, self._bluetooth
+            for token in tuple(self._advertisement_callbacks):
+                if not self._owns_bluetooth(epoch, bluetooth):
+                    break
+                callback = self._advertisement_callbacks.get(token)
+                if callback is None:
+                    continue
+                try:
+                    callback(observation)
+                except (Exception, asyncio.CancelledError):
+                    _LOG.exception("AwoX on_advertisement callback failed")
 
-    def _handle_advertisement_event(self, info) -> None:
+    def _handle_advertisement_event(self, info, *, publish=True) -> bool:
+        """Ingest service info, returning whether it parsed as AwoX, even if stale."""
         observation = self._from_service_info(info)
-        if observation is not None:
-            self._publish_observation(observation)
-
-    def _publish_observation(self, observation: DiscoveredDevice) -> None:
-        """Cache and deliver one parsed event; never publish a stale record."""
-        if not self._save_observation(observation):
-            return
-        observation = self._latest_observations[observation.address.upper()]
-        for callback in tuple(self._advertisement_callbacks.values()):
-            try:
-                callback(observation)
-            except (Exception, asyncio.CancelledError):
-                _LOG.exception("AwoX on_advertisement callback failed")
+        if observation is None:
+            return False
+        self._save_observation(observation, publish=publish)
+        return True
 
     def _subscribe_address(self, address: str) -> None:
         address = address.upper()
@@ -181,7 +174,7 @@ class ESPHomeProxy:
             def receive(info):
                 # Unregister cannot retract callbacks already queued by the
                 # backend. Never let an older manager populate a new cache.
-                if self._advertisement_epoch == epoch and self._bluetooth is bluetooth:
+                if self._owns_bluetooth(epoch, bluetooth):
                     self._handle_advertisement_event(info)
 
             self._unregister_per_address[address] = register(receive, address)
@@ -195,13 +188,16 @@ class ESPHomeProxy:
         every incoming packet to avoid duplicate notifications.
         """
         address = info.address.upper()
-        if address in self._unregister_per_address:
-            return
-        observation = self._from_service_info(info)
-        if observation is None:
-            return
-        self._publish_observation(observation)
-        self._subscribe_address(address)
+        epoch, bluetooth = self._advertisement_epoch, self._bluetooth
+        if (address not in self._unregister_per_address
+                and self._handle_advertisement_event(info)
+                and self._owns_bluetooth(epoch, bluetooth)):
+            self._subscribe_address(address)
+
+    def _cache_service_info(self, info) -> None:
+        """Ingest a scanner snapshot without synthesizing an advertisement event."""
+        if self._handle_advertisement_event(info, publish=False):
+            self._subscribe_address(info.address)
 
     def _start_advertisement_callbacks(self) -> None:
         """Seed existing ESPHome discoveries and register per-address listeners.
@@ -214,20 +210,21 @@ class ESPHomeProxy:
         discover = getattr(self._bluetooth, "async_discovered_service_info", None)
         if discover is not None:
             for info in tuple(discover(False)):
-                observation = self._from_service_info(info)
-                if observation is not None:
-                    self._save_observation(observation)
-                    self._subscribe_address(info.address)
+                self._cache_service_info(info)
 
     def _stop_advertisement_callbacks(self) -> None:
         per_address, self._unregister_per_address = self._unregister_per_address, {}
         for cancel in tuple(per_address.values()):
             try:
                 cancel()
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 _LOG.exception("AwoX advertisement unsubscribe failed")
 
     def _start_late_stop(self, manager, lock: asyncio.Lock) -> asyncio.Task:
+        existing = self._late_stops.get(lock)
+        if existing is not None and not existing[1].done():
+            return existing[1]
+
         async def stop():
             async with lock:
                 await manager.stop()
@@ -239,12 +236,37 @@ class ESPHomeProxy:
             if result.cancelled():
                 return  # Retain ownership for explicit cleanup.
             if result.exception() is None:
-                self._late_stops.pop(lock)
+                current = self._late_stops.get(lock)
+                if current is not None and current[1] is result:
+                    del self._late_stops[lock]
             else:
                 _LOG.error("AwoX late ESPHome API stop failed", exc_info=result.exception())
 
-        task.add_done_callback(finished)
+        if task.done():
+            finished(task)
+        else:
+            task.add_done_callback(finished)
         return task
+
+    def _create_bluetooth_manager(self, base_type, epoch):
+        """Bridge the standalone manager's discovery hook to this context."""
+        owner = self
+
+        class StandaloneBluetoothManager(base_type):
+            def _discover_service_info(self, service_info):
+                # The base manager calls this for newly seen / changed packets.
+                # It has NO Home Assistant async_register_callback API, so
+                # bridge the hook directly to our AwoX advertisement stream.
+                # An old manager can still dispatch already-queued callbacks
+                # after shutdown/reopen. Its events belong to the old cache.
+                if not owner._owns_bluetooth(epoch, self):
+                    return
+                try:
+                    owner._handle_changed_advertisement(service_info)
+                except Exception:
+                    _LOG.exception("AwoX advertisement discovery handler failed")
+
+        return StandaloneBluetoothManager()
 
     async def __aenter__(self) -> "ESPHomeProxy":
         global _active_proxy
@@ -254,6 +276,7 @@ class ESPHomeProxy:
             raise RuntimeError("ESPHomeProxy context is already active")
         if _active_proxy is not None:
             raise RuntimeError("another ESPHomeProxy context is already active")
+        import bleak_esphome
         from bleak_esphome import APIConnectionManager
         from bleak_esphome.backend.client import ESPHomeClient
         from habluetooth import HaBleakClientWrapper
@@ -261,29 +284,13 @@ class ESPHomeProxy:
 
         self._advertisement_epoch += 1
         epoch = self._advertisement_epoch
-        owner = self
-
-        class StandaloneBluetoothManager(habluetooth.BluetoothManager):
-            def _discover_service_info(self, service_info):
-                # The base manager calls this for newly seen / changed packets.
-                # It has NO Home Assistant async_register_callback API, so
-                # bridge the hook directly to our AwoX advertisement stream.
-                # An old manager can still dispatch already-queued callbacks
-                # after shutdown/reopen. Its events belong to the old cache.
-                if owner._advertisement_epoch != epoch or owner._bluetooth is not self:
-                    return
-                try:
-                    owner._handle_changed_advertisement(service_info)
-                except Exception:
-                    _LOG.exception("AwoX advertisement discovery handler failed")
-
         # habluetooth keeps its manager globally. Preserve an earlier owner
         # so this standalone context does not leave a stopped manager behind.
         try:
             previous = habluetooth.get_manager()
         except RuntimeError:  # no manager has been registered yet
             previous = None
-        bluetooth = StandaloneBluetoothManager()
+        bluetooth = self._create_bluetooth_manager(habluetooth.BluetoothManager, epoch)
         self._previous_bluetooth_manager = previous
         self._bluetooth = bluetooth
         _active_proxy = self
@@ -301,7 +308,7 @@ class ESPHomeProxy:
                 self._bluetooth_setup = None
             # close() can run in a different task while startup is suspended.
             # Never construct/start a new API manager after that close.
-            if self._advertisement_epoch != epoch or self._bluetooth is not bluetooth:
+            if not self._owns_bluetooth(epoch, bluetooth):
                 raise RuntimeError("ESPHomeProxy context closed during Bluetooth setup")
             manager = APIConnectionManager(
                 {"address": self._host, "noise_psk": self._key or None}
@@ -318,54 +325,53 @@ class ESPHomeProxy:
             loop = asyncio.get_running_loop()
             deadline = loop.time() + 30
             starting = asyncio.create_task(manager.start())
+            # Newer bleak-esphome explicitly reports that stop aborted start;
+            # older versions do not export this exception type.
+            aborted_type = getattr(bleak_esphome, "ESPHomeStartAborted", ())
+
+            def needs_late_stop(task):
+                return not task.cancelled() and not isinstance(task.exception(), aborted_type)
+
             try:
-                done, _ = await asyncio.wait({starting}, timeout=30)
-                if not done:
-                    raise asyncio.TimeoutError("ESPHome API startup timed out")
-                starting.result()
-                if loop.time() >= deadline:
-                    raise asyncio.TimeoutError("ESPHome API startup timed out")
+                await _result_before_deadline(starting, deadline, "ESPHome API startup timed out")
+                if not self._owns_bluetooth(epoch, bluetooth):
+                    raise RuntimeError("ESPHomeProxy context closed during API setup")
             except BaseException:
-                # __aexit__ stops the API manager immediately. If its start
-                # nonetheless finishes later, stop the SAME manager once more.
-                # Never touch self._manager: it may belong to a new context.
-                late_start_cleanup_gate = asyncio.get_running_loop().create_future()
+                if not starting.done():
+                    # The normal exit owns the first stop. A native start
+                    # that finishes later may have acquired resources even
+                    # when its eventual outcome is an exception.
+                    late_start_cleanup_gate = loop.create_future()
 
-                def dispose_late_start(task: asyncio.Task) -> None:
-                    if task.cancelled():
-                        return
-                    try:
-                        task.result()
-                    except BaseException:
-                        return  # Observe a late backend failure.
+                    def dispose_late_start(task: asyncio.Task) -> None:
+                        if needs_late_stop(task):
+                            late_start_cleanup_gate.add_done_callback(
+                                lambda _: self._start_late_stop(manager, stop_lock)
+                            )
 
-                    async def stop_abandoned() -> None:
-                        # A late success can arrive during the *first* stop.
-                        # Never overlap two stops on the same API manager.
-                        await late_start_cleanup_gate
-                        self._start_late_stop(manager, stop_lock)
-
-                    asyncio.create_task(stop_abandoned())
-
-                starting.add_done_callback(dispose_late_start)
-                starting.cancel()
+                    starting.add_done_callback(dispose_late_start)
+                    starting.cancel()
+                elif (not self._context_is_current(epoch, manager, bluetooth)
+                      and needs_late_stop(starting)):
+                    # A concurrent exit may already have stopped this old
+                    # manager. Treat a late error like a late success, while
+                    # preserving the actual startup error for its caller.
+                    task = self._start_late_stop(manager, stop_lock)
+                    await asyncio.wait({task}, timeout=15)
+                else:
+                    _observe_task_result(starting)
                 raise
-            if self._advertisement_epoch != epoch or self._bluetooth is not bluetooth:
-                # A concurrent exit may have stopped the manager *before*
-                # start() finished. Stop again after its late completion.
-                task = self._start_late_stop(manager, stop_lock)
-                # Wait without transferring caller cancellation to the stop.
-                await asyncio.wait({task}, timeout=15)
-                raise RuntimeError("ESPHomeProxy context closed during API setup")
+            self._client_types = (HaBleakClientWrapper, ESPHomeClient)
+            self._start_advertisement_callbacks()
         except BaseException:
             # An older opening task must not tear down a NEW context started
             # with this proxy object after its prior one was closed.
             try:
-                if self._advertisement_epoch == epoch and self._bluetooth is bluetooth:
+                if self._owns_bluetooth(epoch, bluetooth):
                     try:
                         await self.__aexit__(None, None, None)
                     except BaseException:
-                        pass  # preserve the original setup failure
+                        _LOG.exception("AwoX proxy cleanup failed after setup error")
             finally:
                 if (
                     late_start_cleanup_gate is not None
@@ -374,14 +380,14 @@ class ESPHomeProxy:
                     late_start_cleanup_gate.set_result(None)
             raise
 
-        self._client_type = HaBleakClientWrapper
-        self._backend_type = ESPHomeClient
-        try:
-            self._start_advertisement_callbacks()
-        except BaseException:
-            await self.__aexit__(None, None, None)
-            raise
         return self
+
+    def _owns_bluetooth(self, epoch, bluetooth) -> bool:
+        """Bluetooth context identity, including before the API manager exists."""
+        return self._advertisement_epoch == epoch and self._bluetooth is bluetooth
+
+    def _context_is_current(self, epoch, manager, bluetooth) -> bool:
+        return self._owns_bluetooth(epoch, bluetooth) and self._manager is manager
 
     async def scan_mesh_devices(self, duration: float = 6.5) -> tuple[DiscoveredDevice, ...]:
         """Discover AwoX advertisements received by this ESPHome proxy.
@@ -401,21 +407,20 @@ class ESPHomeProxy:
         # the proxy while we sleep; mixing its two discovery caches would
         # return observations from a session that did not perform this scan.
         manager, bluetooth = self._manager, self._bluetooth
+        epoch = self._advertisement_epoch
         deadline = time.monotonic() + duration
-        while True:
-            if self._manager is not manager or self._bluetooth is not bluetooth:
+
+        def require_context():
+            if not self._context_is_current(epoch, manager, bluetooth):
                 raise RuntimeError("ESPHomeProxy context changed or closed during scan")
+
+        while True:
+            require_context()
             # A snapshot is not an event stream. Never call on_advertisement
             # merely because the same cached entry was polled again.
             for info in bluetooth.async_discovered_service_info(False):
-                if self._manager is not manager or self._bluetooth is not bluetooth:
-                    raise RuntimeError(
-                        "ESPHomeProxy context changed or closed during scan"
-                    )
-                observation = self._from_service_info(info)
-                if observation is not None:
-                    self._save_observation(observation)
-                    self._subscribe_address(info.address)
+                require_context()
+                self._cache_service_info(info)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -423,8 +428,7 @@ class ESPHomeProxy:
         # The per-address event stream may observe a valid device which is
         # absent from the manager's latest snapshot. Include those live
         # observations, and prefer their newest accepted RSSI/metadata.
-        if self._manager is not manager or self._bluetooth is not bluetooth:
-            raise RuntimeError("ESPHomeProxy context changed or closed during scan")
+        require_context()
         return tuple(self._latest_observations[address]
                      for address in sorted(self._latest_observations))
 
@@ -433,46 +437,54 @@ class ESPHomeProxy:
         if (
             self._manager is None
             or self._bluetooth is None
-            or self._client_type is None
+            or self._client_types is None
         ):
             raise RuntimeError("enter ESPHomeProxy context first")
         if not isinstance(mac, str) or not mac:
             raise ValueError("MAC address must be a nonempty string")
         mac = mac.upper()  # Same canonical form as get_advertisement/cache keys.
         manager, bluetooth = self._manager, self._bluetooth
-        client_type, backend_type = self._client_type, self._backend_type
+        epoch = self._advertisement_epoch
+        client_types = self._client_types
+        client_type, backend_type = client_types
+
+        def context_current():
+            return (self._context_is_current(epoch, manager, bluetooth)
+                    and self._client_types is client_types)
+
         deadline = time.monotonic() + self._discovery_timeout
-        while True:
-            if (
-                self._manager is not manager
-                or self._bluetooth is not bluetooth
-                or self._client_type is not client_type
-                or self._backend_type is not backend_type
-            ):
+
+        def require_lookup():
+            if not context_current():
                 raise RuntimeError(
                     "ESPHomeProxy context changed or closed during transport lookup"
-                )
-            if time.monotonic() >= deadline:
-                raise LookupError("no connectable proxy advertisement for given device")
-            device = bluetooth.async_ble_device_from_address(mac, True)
-            if (
-                self._manager is not manager
-                or self._bluetooth is not bluetooth
-                or self._client_type is not client_type
-                or self._backend_type is not backend_type
-            ):
-                raise RuntimeError(
-                    "ESPHomeProxy context changed or closed during transport lookup"
-                )
-            if time.monotonic() >= deadline:
-                raise LookupError("no connectable proxy advertisement for given device")
-            if device is not None:
-                return ESPHomeNoCCCDTransport(
-                    device, client_factory=client_type, backend_type=backend_type
                 )
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise LookupError("no connectable proxy advertisement for given device")
+            return remaining
+
+        while True:
+            require_lookup()
+            device = bluetooth.async_ble_device_from_address(mac, True)
+            remaining = require_lookup()
+            if device is not None:
+                def create_client(*args, **kwargs):
+                    if not context_current():
+                        raise RuntimeError("ESPHomeProxy transport belongs to a closed context")
+                    try:
+                        from habluetooth import get_manager
+
+                        current = get_manager()
+                    except (ImportError, RuntimeError) as exc:
+                        raise RuntimeError("ESPHomeProxy Bluetooth manager is unavailable") from exc
+                    if current is not bluetooth:
+                        raise RuntimeError("ESPHomeProxy Bluetooth manager changed")
+                    return client_type(*args, **kwargs)
+
+                return ESPHomeNoCCCDTransport(
+                    device, client_factory=create_client, backend_type=backend_type
+                )
             await asyncio.sleep(min(0.4, remaining))
 
     async def __aexit__(self, *_args) -> None:
@@ -482,13 +494,11 @@ class ESPHomeProxy:
             tasks = {
                 self._start_late_stop(manager, lock) if task.done() else task
                 for lock, (manager, task) in tuple(self._late_stops.items())
-                if not task.done() or task.cancelled() or task.exception() is not None
+                if not task.done() or _task_failed(task)
             }
             if tasks:
-                done, pending = await asyncio.wait(tasks, timeout=15)
-                if pending:
-                    raise asyncio.TimeoutError("ESPHome late API cleanup exceeded 15 seconds")
-                for task in done:
+                await _wait_for_tasks(tasks, 15, "ESPHome late API cleanup exceeded 15 seconds")
+                for task in tasks:
                     task.result()
             return
         async with self._close_lock:
@@ -504,8 +514,7 @@ class ESPHomeProxy:
                 stop_lock = self._manager_stop_lock
                 previous = self._previous_bluetooth_manager
                 setup_finished = self._bluetooth_setup
-                self._client_type = None
-                self._backend_type = None
+                self._client_types = None
                 bluetooth_stopped = False
 
                 async def cleanup() -> None:
@@ -547,13 +556,13 @@ class ESPHomeProxy:
             if task is None or task.done():
                 task = asyncio.create_task(self._cleanup_action())
                 task.add_done_callback(_observe_task_result)
-                self._cleanup_task = task
+                # Eager execution may have completed cleanup before returning.
+                if self._cleanup_action is not None:
+                    self._cleanup_task = task
         # Caller cancellation and the deadline never discard unfinished
         # cleanup. Repeated closes share it; a failed task is retried only
         # by an explicit later close, skipping already completed steps.
-        done, _ = await asyncio.wait({task}, timeout=15)
-        if not done:
-            raise asyncio.TimeoutError("ESPHome proxy cleanup exceeded 15 seconds")
+        await _wait_for_tasks({task}, 15, "ESPHome proxy cleanup exceeded 15 seconds")
         if task.cancelled():
             raise RuntimeError("ESPHome proxy cleanup was cancelled; outcome unknown")
         task.result()

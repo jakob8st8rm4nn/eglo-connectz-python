@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import patch
 
 from awox.esphome_proxy import ESPHomeProxy
+from awox.transport import _wait_for_tasks
 from test_proxy_cleanup_disconnect_validation import FakeProxyDeps
 
 
@@ -23,11 +24,11 @@ class ProxyBoundedCleanupTests(unittest.IsolatedAsyncioTestCase):
                 await release.wait()
         cls = deps.modules['bleak_esphome'].APIConnectionManager if stage == 'api' else deps.modules['habluetooth'].BluetoothManager
         method = 'stop' if stage == 'api' else 'async_stop'
-        original_wait = asyncio.wait
-        async def short_wait(tasks, *, timeout=None, return_when=asyncio.ALL_COMPLETED):
-            return await original_wait(tasks, timeout=.02 if timeout == 15 else timeout,
-                                       return_when=return_when)
-        with patch.dict(sys.modules, deps.modules), patch.object(cls, method, blocked), patch.object(asyncio, 'wait', short_wait):
+        async def short_wait(tasks, timeout, message):
+            await _wait_for_tasks(tasks, min(timeout, .05), message)
+
+        with (patch.dict(sys.modules, deps.modules), patch.object(cls, method, blocked),
+              patch('awox.esphome_proxy._wait_for_tasks', short_wait)):
             proxy = await ESPHomeProxy('test.invalid').__aenter__()
             closing = asyncio.create_task(proxy.__aexit__())
             try:

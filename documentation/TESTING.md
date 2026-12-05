@@ -30,17 +30,24 @@ Offline example execution is not a hardware confirmation. No automated tests
 operate real cloud endpoints or Bluetooth devices. Hardware investigations and
 private logs are not included in the published package.
 
-## Optional ESPHome dependency compatibility
+## Optional Bluetooth dependency compatibility
 
 The ordinary offline test job does **not** install the optional ESPHome
 packages; hardware and network access are unnecessary for it. A separate CI
-job installs the **real** optional dependencies and runs
-`tests/test_esphome_installed_dependencies.py` to check import and interface
-availability. To reproduce locally:
+job installs the real ESPHome and BlueZ extras on Linux and exercises the
+installed interfaces, BlueZ routing, notification cancellation and GATT cleanup.
+To reproduce the job locally on Linux with Python 3.13:
 
 ```console
-python -m pip install -e '.[esphome]' pytest
-python -m pytest -q tests/test_esphome_installed_dependencies.py
+python -m pip install -e '.[esphome,bluez]' pytest
+python -m pytest -q \
+  tests/test_esphome_installed_dependencies.py \
+  tests/test_bluez_transport.py \
+  tests/test_bluetooth_execution_review.py \
+  tests/test_bluetooth_lifecycle_consolidated.py \
+  tests/test_esphome_no_cccd_transport.py \
+  tests/test_bounded_gatt_cleanup.py \
+  tests/test_proxy_api_start_cancellation.py
 python -m pip show bleak-esphome habluetooth bleak
 ```
 

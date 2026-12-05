@@ -9,6 +9,7 @@ from .transport import GattQueue, ConnectionLost, DiscoveredDevice
 from .esphome_proxy import ESPHomeProxy
 from .advertisements import AdvertisementRecord, AdvertisementLightState
 from .esphome_transport import ESPHomeNoCCCDTransport
+from .bleak_transport import BleakGattTransport
 from .status import (
     LampStatus,
     StatusStore,

@@ -8,7 +8,13 @@ import unittest
 from unittest.mock import patch
 
 from awox.esphome_proxy import ESPHomeProxy
+from awox.transport import _result_before_deadline
 from test_proxy_cleanup_disconnect_validation import FakeProxyDeps
+
+
+async def _short_startup_deadline(task, deadline, message):
+    deadline = min(deadline, asyncio.get_running_loop().time() + .05)
+    return await _result_before_deadline(task, deadline, message)
 
 
 class ProxyStartCancelTimeoutTests(unittest.IsolatedAsyncioTestCase):
@@ -29,18 +35,6 @@ class ProxyStartCancelTimeoutTests(unittest.IsolatedAsyncioTestCase):
                 await release.wait()
 
         original_wait_for = asyncio.wait_for
-        original_wait = asyncio.wait
-
-        async def short_wait(tasks, *, timeout=None, return_when=asyncio.ALL_COMPLETED):
-            return await original_wait(tasks, timeout=0.02 if timeout == 30 else timeout,
-                                       return_when=return_when)
-
-        async def short_wait_for(awaitable, timeout, *args, **kwargs):
-            # Shorten the production 30-second proxy startup timeout only.
-            return await original_wait_for(
-                awaitable, 0.02 if timeout == 30 else timeout, *args, **kwargs
-            )
-
         api_cls = deps.modules['bleak_esphome'].APIConnectionManager
         original_stop = api_cls.stop
 
@@ -51,8 +45,8 @@ class ProxyStartCancelTimeoutTests(unittest.IsolatedAsyncioTestCase):
         with (patch.dict(sys.modules, deps.modules),
               patch.object(api_cls, 'start', delayed_start),
               patch.object(api_cls, 'stop', counted_stop),
-              patch.object(asyncio, 'wait_for', short_wait_for),
-              patch.object(asyncio, 'wait', short_wait)):
+              patch('awox.esphome_proxy._result_before_deadline',
+                    _result_before_deadline if cancel_explicitly else _short_startup_deadline)):
             proxy = ESPHomeProxy('fake.local')
             operation = asyncio.create_task(proxy.__aenter__())
             try:
@@ -119,16 +113,11 @@ class ProxyStartCancelTimeoutTests(unittest.IsolatedAsyncioTestCase):
                 first_stop_started.set()
                 await release_first_stop.wait()
 
-        old_wait = asyncio.wait
-        async def quick_wait(tasks, *, timeout=None, return_when=asyncio.ALL_COMPLETED):
-            return await old_wait(tasks, timeout=0.02 if timeout == 30 else timeout,
-                                  return_when=return_when)
-
         manager_type = deps.modules['bleak_esphome'].APIConnectionManager
         with (patch.dict(sys.modules, deps.modules),
               patch.object(manager_type, 'start', start),
               patch.object(manager_type, 'stop', stop),
-              patch.object(asyncio, 'wait', quick_wait)):
+              patch('awox.esphome_proxy._result_before_deadline', _short_startup_deadline)):
             proxy = ESPHomeProxy('test.invalid')
             operation = asyncio.create_task(proxy.__aenter__())
             try:
@@ -180,16 +169,11 @@ class ProxyStartCancelTimeoutTests(unittest.IsolatedAsyncioTestCase):
         async def stop(manager):
             stops.append(manager)
 
-        old_wait = asyncio.wait
-        async def quick_wait(tasks, *, timeout=None, return_when=asyncio.ALL_COMPLETED):
-            return await old_wait(tasks, timeout=0.02 if timeout == 30 else timeout,
-                                  return_when=return_when)
-
         with (patch.dict(sys.modules, deps.modules),
               patch.object(cls, '__init__', create),
               patch.object(cls, 'start', start),
               patch.object(cls, 'stop', stop),
-              patch.object(asyncio, 'wait', quick_wait)):
+              patch('awox.esphome_proxy._result_before_deadline', _short_startup_deadline)):
             first = ESPHomeProxy('first.invalid')
             old = asyncio.create_task(first.__aenter__())
             second = ESPHomeProxy('second.invalid')

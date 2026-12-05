@@ -162,11 +162,17 @@ class BehaviorRegressions(unittest.IsolatedAsyncioTestCase):
         self.assertLess(elapsed, .078)  # No extra full reply window after slow write.
 
     async def test_schedule_reply_during_slow_write_before_deadline_counts(self):
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        offset = 0.0
+
         class SlowTransport(FakeTransport):
             async def write(self, characteristic, data, response):
+                nonlocal offset
                 await super().write(characteristic, data, response)
                 if characteristic == COMMAND_UUID:
-                    await asyncio.sleep(.055)
+                    # The reply arrived before the deadline, but Write finishes after it.
+                    offset += 2.0
 
         await self.mesh.disconnect()
         self.transport = SlowTransport()
@@ -176,7 +182,8 @@ class BehaviorRegressions(unittest.IsolatedAsyncioTestCase):
         timer = ScheduleWritePart.timer(
             20, routine_white_settings(20, 50, power_on=False), enabled=True,
         )
-        result = await self.mesh.set_timer(ID, timer, timeout=.02)
+        with patch.object(loop, 'time', side_effect=lambda: real_time() + offset):
+            result = await self.mesh.set_timer(ID, timer, timeout=1)
         self.assertIsNotNone(result.start_response)
         self.assertTrue(result.complete)
 

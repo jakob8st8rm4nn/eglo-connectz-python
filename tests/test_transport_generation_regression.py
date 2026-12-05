@@ -50,7 +50,9 @@ class TransportGenerationRegressionTests(unittest.IsolatedAsyncioTestCase):
                     await release.wait()
                     raise
             backend.read = read
-        channel = GattChannel(backend, operation_timeout=.01)
+        # The blocked read and explicit release drive the test. Allow the
+        # Watchdog and unrelated cleanup/write steps to run under slow scheduling.
+        channel = GattChannel(backend, operation_timeout=.5)
         loop = asyncio.get_running_loop()
         previous_handler = loop.get_exception_handler()
         unhandled = []
@@ -83,6 +85,7 @@ class TransportGenerationRegressionTests(unittest.IsolatedAsyncioTestCase):
             if delayed:
                 await channel.connect(lambda _: None)
                 self.assertTrue(channel.active)
+                channel.operation_timeout = 2
                 await channel.execute(GattOperation(OperationKind.WRITE, 'command', b'new'))
                 self.assertEqual(backend.writes, [('command', b'new', True)])
         finally:

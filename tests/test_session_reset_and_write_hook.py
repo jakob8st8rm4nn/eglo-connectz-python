@@ -51,6 +51,112 @@ class SessionResetTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.session.disconnect()
 
+    async def test_expired_receipt_does_not_block_overlapping_request(self):
+        frame = groups.get_mesh_groups(ID)
+        previous = await self.session.send_and_track_reply(frame, 0x08, target=ID, timeout=1)
+        previous._deadline = asyncio.get_running_loop().time() - 1
+        current = await self.session.send_and_track_reply(frame, 0x08, target=ID, timeout=1)
+        self.assertIsNone(await previous.wait())
+        self.assertFalse(current._future.done())
+
+    async def test_active_read_keeps_first_match_after_reentrant_newer_status(self):
+        newer = bytearray(_VALID_STATUS)
+        newer[5] += 1
+        observations = []
+        self.transport.reply = (0x80, _VALID_STATUS)
+
+        def observe(status):
+            observations.append(status)
+            if len(observations) == 1:
+                self.transport.emit(0x80, bytes(newer))
+
+        self.session._on_status = observe
+        result = await self.session.read_status(ID)
+        self.assertEqual(len(observations), 2)
+        self.assertIs(result, observations[0])
+        self.assertIs(self.session.get_status(ID), observations[1])
+
+    async def test_reentrant_status_callback_preserves_newer_cache(self):
+        newer = bytearray(_VALID_STATUS)
+        newer[5] += 1
+        seen = []
+        notifications = []
+        self.session._on_notification = notifications.append
+
+        def receive_raw(status):
+            if status.raw_response[1:] == _VALID_STATUS:
+                self.transport.emit(0x80, bytes(newer))
+
+        self.session._on_mesh_status = receive_raw
+        self.session._on_status = seen.append
+        self.transport.emit(0x80, _VALID_STATUS)
+        self.assertEqual(len(seen), 1)
+        self.assertIs(self.session.get_status(ID), seen[0])
+        self.assertEqual(self.session.mesh_states[ID, 1].raw_response[1:], bytes(newer))
+        self.assertEqual([event.payload for event in notifications], [bytes(newer), _VALID_STATUS])
+
+    async def test_reentrant_typed_callback_delivers_both_raw_notifications(self):
+        newer = bytearray(_VALID_STATUS)
+        newer[5] += 1
+        typed = []
+        notifications = []
+
+        def observe(status):
+            typed.append(status)
+            if len(typed) == 1:
+                self.transport.emit(0x80, bytes(newer))
+
+        self.session._on_status, self.session._on_notification = observe, notifications.append
+        self.transport.emit(0x80, _VALID_STATUS)
+        self.assertEqual(len(typed), 2)
+        self.assertIs(self.session.get_status(ID), typed[-1])
+        self.assertEqual([event.payload for event in notifications], [bytes(newer), _VALID_STATUS])
+
+    async def test_link_loss_during_status_callback_suppresses_remaining_callbacks(self):
+        for callback in ("_on_mesh_status", "_on_status"):
+            with self.subTest(callback=callback):
+                notifications = []
+                typed = []
+                self.session._on_mesh_status = None
+                self.session._on_status = typed.append
+                self.session._on_notification = notifications.append
+                setattr(self.session, callback, lambda _: self.transport.loss(0))
+                self.transport.emit(0x80, _VALID_STATUS)
+                self.assertEqual(typed, [])
+                self.assertEqual(notifications, [])
+                self.assertEqual(self.session.mesh_states, {})
+                await self.session.disconnect(wait_for_cleanup=True)
+                await self.session.connect()
+
+    async def test_receipt_is_invalidated_while_failed_write_cleanup_is_pending(self):
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        original_disconnect = self.transport.disconnect
+
+        async def disconnect():
+            entered.set()
+            await release.wait()
+            await original_disconnect()
+
+        async def failed_write(*args):
+            raise OSError("native write failed")
+
+        pending = await self.session.send_and_track_reply(
+            groups.get_mesh_groups(ID), 0x08, target=ID, timeout=1
+        )
+        self.transport.disconnect = disconnect
+        self.transport.write = failed_write
+        write = asyncio.create_task(self.session.lamp(ID).set_power(True))
+        try:
+            await asyncio.wait_for(entered.wait(), 1)
+            self.assertFalse(self.session.connected)
+            with self.assertRaises(ConnectionLost):
+                await pending.wait()
+        finally:
+            release.set()
+            with self.assertRaisesRegex(OSError, "native write failed"):
+                await write
+
     async def test_disconnect_clears_all_observations_and_reconnect_retains_mac_check(self):
         statuses = self.session._statuses
         expected_macs = dict(statuses._expected)
@@ -99,6 +205,48 @@ class SessionResetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.source_opcode, 0x82)
         self.assertGreater(second.received_monotonic, first.received_monotonic)
         self.assertIn((ID, 1), self.session.mesh_states)
+
+    async def test_reconnect_waits_for_old_gatt_worker(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        link_closed = asyncio.Event()
+        original_write = self.transport.write
+        original_disconnect = self.transport.disconnect
+
+        async def stalled_write(characteristic, data, response):
+            if characteristic != COMMAND_UUID:
+                return await original_write(characteristic, data, response)
+            started.set()
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    continue
+
+        async def disconnect():
+            await original_disconnect()
+            link_closed.set()
+
+        self.transport.write = stalled_write
+        self.transport.disconnect = disconnect
+        write = asyncio.create_task(self.session.lamp(ID).set_power(True))
+        await asyncio.wait_for(started.wait(), 1)
+        close = asyncio.create_task(self.session.disconnect(wait_for_cleanup=True))
+        try:
+            await asyncio.wait_for(link_closed.wait(), 1)
+            self.assertFalse(close.done())
+            close.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await close
+            with self.assertRaisesRegex(ConnectionLost, "cleanup is still pending"):
+                await self.session.connect()
+        finally:
+            release.set()
+            await self.session.disconnect(wait_for_cleanup=True)
+            await asyncio.gather(write, return_exceptions=True)
+            await asyncio.gather(close, return_exceptions=True)
+        await self.session.connect()
+        self.assertTrue(self.session.connected)
 
     async def test_failed_disconnect_blocks_reconnect_until_explicit_cleanup_retry(self):
         self.transport.emit(0x80, _VALID_STATUS)

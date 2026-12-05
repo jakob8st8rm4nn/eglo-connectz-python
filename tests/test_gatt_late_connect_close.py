@@ -49,6 +49,30 @@ class Backend:
 
 
 class LateConnectAndIdempotentCloseTests(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(hasattr(asyncio, "eager_task_factory"), "requires eager tasks")
+    async def test_eager_disconnect_publishes_task_before_backend_reentry(self):
+        backend = Backend()
+        channel = GattChannel(backend)
+        await channel.connect(lambda _: None)
+        reentrant = []
+        original_disconnect = backend.disconnect
+
+        async def disconnect():
+            if not reentrant:
+                reentrant.append(asyncio.create_task(channel.close()))
+            await original_disconnect()
+
+        backend.disconnect = disconnect
+        loop = asyncio.get_running_loop()
+        previous = loop.get_task_factory()
+        loop.set_task_factory(asyncio.eager_task_factory)
+        try:
+            await channel.close()
+            await reentrant[0]
+            self.assertEqual(backend.disconnects, 1)
+        finally:
+            loop.set_task_factory(previous)
+
     async def test_successful_close_is_idempotent_for_strict_backend(self):
         backend = Backend()
         backend.strict_disconnect = True

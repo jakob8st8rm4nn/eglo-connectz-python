@@ -5,6 +5,7 @@ import sys
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from _bleak_test_support import active_notify_handle
 from awox.esphome_transport import ESPHomeNoCCCDTransport
 from awox.frames import NOTIFY_UUID
 from awox.transport import GattChannel, GattOperation, OperationKind
@@ -68,9 +69,11 @@ class SubscriptionResultContractTests(unittest.IsolatedAsyncioTestCase):
         await self.channel.connect(lambda _: None)
         await self.transport.discover_services()
         self.backend = self.transport._client._backend
+        self._checked_failed_cleanup = False
 
     async def asyncTearDown(self):
-        await self.channel.close()
+        if not self._checked_failed_cleanup:
+            await self.channel.close()
 
     async def test_invalid_subscription_results_are_not_published(self):
         original = self.backend.bluetooth_gatt_start_notify
@@ -82,7 +85,7 @@ class SubscriptionResultContractTests(unittest.IsolatedAsyncioTestCase):
                 self.backend.bluetooth_gatt_start_notify = subscribe
                 with self.assertRaisesRegex(RuntimeError, 'two cleanup callables'):
                     await self.transport.start_notify(NOTIFY_UUID, lambda _: None)
-                self.assertIsNone(self.transport._active_notify)
+                self.assertIsNone(active_notify_handle(self.transport))
                 self.assertEqual(self.backend._notify_cancels, {})
         self.backend.bluetooth_gatt_start_notify = original
         await self.transport.start_notify(NOTIFY_UUID, lambda _: None)
@@ -95,7 +98,7 @@ class SubscriptionResultContractTests(unittest.IsolatedAsyncioTestCase):
             await self.channel.execute(
                 GattOperation(OperationKind.ENABLE_NOTIFY, NOTIFY_UUID), lambda _: None)
         self.assertFalse(self.channel.active)
-        self.assertIsNone(self.transport._active_notify)
+        self.assertIsNone(active_notify_handle(self.transport))
         self.assertEqual(self.backend._notify_cancels, {})
 
     async def test_valid_list_cleanup_is_normalized_and_stops(self):
@@ -108,7 +111,7 @@ class SubscriptionResultContractTests(unittest.IsolatedAsyncioTestCase):
         await self.transport.stop_notify(NOTIFY_UUID)
         self.assertEqual(self.backend.events[-2:], [('remove_callback', 0x12), ('stop', 0x12)])
 
-    async def test_late_invalid_subscription_result_after_cancellation_is_ignored(self):
+    async def test_late_invalid_subscription_result_blocks_cleanup(self):
         entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
         async def subscribe(*args, **kwargs):
             entered.set()
@@ -133,9 +136,15 @@ class SubscriptionResultContractTests(unittest.IsolatedAsyncioTestCase):
             await finished.wait()
             for _ in range(5):
                 await asyncio.sleep(0)
-            self.assertIsNone(self.transport._active_notify)
+            self.assertIsNone(active_notify_handle(self.transport))
             self.assertEqual(self.backend._notify_cancels, {})
             self.assertEqual(errors, [])
+            with self.assertRaisesRegex(RuntimeError, 'two cleanup callables'):
+                await self.channel.close()
+            self._checked_failed_cleanup = True
+            self.assertIsNone(self.transport._client)
+            self.assertIsNotNone(self.transport._owner)
+            self.assertIs(self.transport._owner.client._backend, self.backend)
         finally:
             release.set()
             loop.set_exception_handler(previous)

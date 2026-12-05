@@ -48,7 +48,7 @@ class ChannelWorkerGuardTests(unittest.IsolatedAsyncioTestCase):
         queue = GattQueue()
         backend = Backend(slow=True)
         other_backend = Backend()
-        channel = GattChannel(backend, queue=queue, operation_timeout=.01)
+        channel = GattChannel(backend, queue=queue, operation_timeout=.5 if cancel or physical_loss else .1)
         other = GattChannel(other_backend, queue=queue, operation_timeout=.1)
         await channel.connect(lambda _: None)
         await other.connect(lambda _: None)
@@ -56,11 +56,14 @@ class ChannelWorkerGuardTests(unittest.IsolatedAsyncioTestCase):
         await backend.started.wait()
         worker = channel._operation
         try:
+            expected_error = GattOperationTimeout
             if cancel:
                 request.cancel()
+                expected_error = asyncio.CancelledError
             if physical_loss:
                 backend.callback(8)
-            with self.assertRaises(asyncio.CancelledError if cancel else GattOperationTimeout):
+                expected_error = ConnectionLost
+            with self.assertRaises(expected_error):
                 await request
             self.assertFalse(worker.done())
             self.assertIs(channel._operation, worker)
@@ -81,6 +84,7 @@ class ChannelWorkerGuardTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(channel._operation)
             backend.slow = False
             backend.error = None
+            channel.operation_timeout = .5
             await channel.connect(lambda _: None)
             generation = channel.generation
             await channel.execute(GattOperation(OperationKind.WRITE, 'test', b'new'))

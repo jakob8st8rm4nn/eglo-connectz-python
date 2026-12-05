@@ -3,11 +3,12 @@ import asyncio
 import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from awox.esphome_transport import ESPHomeNoCCCDTransport
 from awox.transport import (ConnectionLost, GattChannel, GattOperation,
-                            GattOperationTimeout, GattQueue, OperationKind)
+                            GattOperationTimeout, GattQueue, OperationKind,
+                            _wait_for_tasks, _wait_for_tasks_until)
 
 
 class UncooperativeDisconnect:
@@ -98,6 +99,7 @@ class BoundedCleanupTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(asyncio.shield(self.channel._closing_task), .5)
         await self.channel.connect(lambda status: None)
         self.backend.stall_write = False
+        self.channel.operation_timeout = .5
         await self.channel.execute(GattOperation(OperationKind.WRITE, '1912', b'new'))
         self.assertTrue(self.channel.active)
         self.assertEqual(self.backend.connects, 2)
@@ -127,6 +129,8 @@ class BoundedCleanupTests(unittest.IsolatedAsyncioTestCase):
             loop.set_exception_handler(previous)
 
     async def test_explicit_close_cancellation_returns_without_waiting_for_backend(self):
+        # Exercise caller cancellation before the independent cleanup watchdog.
+        self.channel.operation_timeout = 1
         closing = self.start(self.channel.close())
         await asyncio.wait_for(self.backend.disconnect_started.wait(), .5)
         closing.cancel()
@@ -158,6 +162,86 @@ class BoundedCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.backend.release.set()
         await asyncio.wait_for(second, .5)
         self.assertEqual(self.backend.disconnects, 1)
+
+    async def test_invalidation_releases_shared_queue_before_worker_finishes(self):
+        queue = GattQueue()
+        started, release = asyncio.Event(), asyncio.Event()
+        backend = UncooperativeDisconnect()
+        backend.release.set()
+        neighbor = UncooperativeDisconnect()
+        neighbor.release.set()
+        neighbor.stall_write = False
+
+        async def pending_write(*args):
+            started.set()
+            while not release.is_set():
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    continue
+
+        backend.write = pending_write
+        old = GattChannel(backend, queue=queue, operation_timeout=5)
+        new = GattChannel(neighbor, queue=queue)
+        await old.connect(lambda _: None)
+        await new.connect(lambda _: None)
+        command = GattOperation(OperationKind.WRITE, '1912', b'once')
+        operation = asyncio.create_task(old.execute(command))
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            worker = old._operation
+            await old.close()
+            with self.assertRaises(ConnectionLost):
+                await asyncio.wait_for(asyncio.shield(operation), 1)
+            await asyncio.wait_for(new.execute(command), 1)
+            self.assertEqual(neighbor.writes, [b'once'])
+            self.assertFalse(worker.done())
+            with self.assertRaisesRegex(ConnectionLost, "GATT operation is still pending"):
+                await old.connect(lambda _: None)
+        finally:
+            release.set()
+            await asyncio.gather(operation, return_exceptions=True)
+            await old.close()
+            await new.close()
+
+    async def test_neighbor_can_write_while_failed_operation_is_closing(self):
+        for failure, expected in (
+            ("timeout", GattOperationTimeout),
+            ("cancel", asyncio.CancelledError),
+            ("error", OSError),
+        ):
+            with self.subTest(failure=failure):
+                queue = GattQueue()
+                backend = UncooperativeDisconnect()
+                neighbor = UncooperativeDisconnect()
+                neighbor.stall_write = False
+                neighbor.release.set()
+                if failure == "error":
+                    async def write(*args):
+                        backend.write_started.set()
+                        raise OSError("write failed")
+                    backend.write = write
+                old = GattChannel(backend, queue=queue, operation_timeout=.4)
+                other = GattChannel(neighbor, queue=queue)
+                await old.connect(lambda _: None)
+                await other.connect(lambda _: None)
+                operation = GattOperation(OperationKind.WRITE, '1912', b'once')
+                pending = asyncio.create_task(old.execute(operation))
+                try:
+                    await asyncio.wait_for(backend.write_started.wait(), 1)
+                    if failure == "cancel":
+                        pending.cancel()
+                    await asyncio.wait_for(backend.disconnect_started.wait(), 1)
+                    await asyncio.wait_for(other.execute(operation), .2)
+                    self.assertFalse(pending.done())
+                    self.assertEqual(neighbor.writes, [b'once'])
+                finally:
+                    backend.release.set()
+                    await asyncio.gather(pending, return_exceptions=True)
+                    await old.close()
+                    await other.close()
+                with self.assertRaises(expected):
+                    await pending
 
     async def test_other_device_can_use_shared_queue_after_watchdog_cleanup_timeout(self):
         queue = GattQueue()
@@ -202,6 +286,73 @@ class FailedCleanupReconnectTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancelled_disconnect_blocks_reconnect_until_explicit_cleanup_succeeds(self):
         await self.check_failed_cleanup(asyncio.CancelledError())
+
+    async def test_deadline_waits_retry_early_wakeup(self):
+        loop = asyncio.get_running_loop()
+        channel = GattChannel(SimpleNamespace())
+        for wait_kind in ('relative', 'absolute', 'operation'):
+            for completes in (False, True):
+                with self.subTest(wait_kind=wait_kind, completes=completes):
+                    now = 100.0
+                    timeouts = []
+                    task, invalidated = loop.create_future(), loop.create_future()
+
+                    async def wake(tasks, *, timeout, **_kwargs):
+                        nonlocal now
+                        timeouts.append(timeout)
+                        if len(timeouts) == 1:
+                            now += .25
+                        elif completes:
+                            now += .5
+                            task.set_result(b"reply")
+                            return {task}, set(tasks) - {task}
+                        else:
+                            now += timeout
+                        return set(), tasks
+
+                    if wait_kind == 'operation':
+                        waiter = channel._wait_for_operation(task, invalidated, 101.0)
+                    elif wait_kind == 'absolute':
+                        waiter = _wait_for_tasks_until({task}, 101.0, "test deadline")
+                    else:
+                        waiter = _wait_for_tasks({task}, 1.0, "test deadline")
+                    try:
+                        with patch.object(loop, "time", side_effect=lambda: now):
+                            with patch("awox.transport.asyncio.wait", side_effect=wake):
+                                if completes:
+                                    expected = b"reply" if wait_kind == 'operation' else None
+                                    self.assertEqual(await waiter, expected)
+                                else:
+                                    with self.assertRaises(asyncio.TimeoutError):
+                                        await waiter
+                        self.assertEqual(timeouts, [1.0, .75])
+                        self.assertEqual(task.done(), completes)
+                    finally:
+                        task.cancel()
+                        invalidated.cancel()
+
+    async def test_early_cleanup_wakeup_waits_for_original_deadline(self):
+        backend = SimpleNamespace(disconnect=AsyncMock())
+        channel = GattChannel(backend, operation_timeout=1)
+        loop = asyncio.get_running_loop()
+        now = 100.0
+        timeouts = []
+
+        async def wake(tasks, *, timeout):
+            nonlocal now
+            timeouts.append(timeout)
+            now += .25 if len(timeouts) == 1 else timeout
+            return set(), tasks
+
+        with patch.object(loop, "time", side_effect=lambda: now):
+            with patch("awox.transport.asyncio.wait", side_effect=wake):
+                with self.assertRaisesRegex(asyncio.TimeoutError, "cleanup timeout"):
+                    await channel.close()
+
+        self.assertEqual(timeouts, [1.0, .75])
+        await asyncio.gather(channel._closing_task, return_exceptions=True)
+        self.assertTrue(channel._closing_task.cancelled())
+        self.assertIsNone(channel._closing_deadline)
 
     async def test_watchdog_cancelled_disconnect_stays_blocked_after_task_finishes(self):
         started = asyncio.Event()
@@ -262,33 +413,35 @@ class FailedCleanupReconnectTests(unittest.IsolatedAsyncioTestCase):
         old = SimpleNamespace(_backend=Backend(), is_connected=True,
                               disconnect=AsyncMock(side_effect=failure))
         new = SimpleNamespace(_backend=Backend(), is_connected=True, disconnect=AsyncMock())
-        establish = AsyncMock(side_effect=(old, new))
+        old.connect = AsyncMock()
+        new.connect = AsyncMock()
+        establish = Mock(side_effect=(old, new))
         transport = ESPHomeNoCCCDTransport(
-            SimpleNamespace(address='02:00:00:00:00:01'), client_factory=object,
+            SimpleNamespace(address='02:00:00:00:00:01'), client_factory=establish,
             backend_type=Backend)
         channel = GattChannel(transport, operation_timeout=.01)
-        with patch('awox.esphome_transport._ESPHomeBleakTransportBase._open_client', side_effect=establish):
-            await channel.connect(lambda _: None)
-            if replacement:
-                # The adapter also preserves a client when cleanup before a
-                # replacement connect fails, without creating a second client.
-                with self.assertRaises(OSError):
-                    await transport.connect(lambda _: None)
-                self.assertEqual(establish.await_count, 1)
-            else:
-                expected = ConnectionLost if isinstance(failure, asyncio.CancelledError) else OSError
-                with self.assertRaises(expected):
-                    await channel.close()
-                with self.assertRaises(ConnectionLost):
-                    await channel.connect(lambda _: None)
-            self.assertIs(transport._client, old)
-            old.disconnect.side_effect = None
-            await channel.close()
-            self.assertEqual(old.disconnect.await_count, 2)
-            self.assertIsNone(transport._client)
-            await channel.connect(lambda _: None)
-            self.assertIs(transport._client, new)
-            await channel.close()
+        await channel.connect(lambda _: None)
+        if replacement:
+            # The adapter also preserves a client when cleanup before a
+            # replacement connect fails, without creating a second client.
+            with self.assertRaises(OSError):
+                await transport.connect(lambda _: None)
+            self.assertEqual(establish.call_count, 1)
+        else:
+            expected = ConnectionLost if isinstance(failure, asyncio.CancelledError) else OSError
+            with self.assertRaises(expected):
+                await channel.close()
+            with self.assertRaises(ConnectionLost):
+                await channel.connect(lambda _: None)
+        self.assertIsNone(transport._client)
+        self.assertIs(transport._owner.client, old)
+        old.disconnect.side_effect = None
+        await channel.close()
+        self.assertEqual(old.disconnect.await_count, 2)
+        self.assertIsNone(transport._client)
+        await channel.connect(lambda _: None)
+        self.assertIs(transport._client, new)
+        await channel.close()
 
     async def test_esphome_failed_disconnect_retains_client_for_explicit_cleanup(self):
         await self.check_adapter_cleanup(OSError('disconnect failed'))
@@ -308,28 +461,29 @@ class FailedCleanupReconnectTests(unittest.IsolatedAsyncioTestCase):
             raise OSError('old cleanup failed late')
         old = SimpleNamespace(_backend=Backend(), is_connected=True, disconnect=fail_late)
         new = SimpleNamespace(_backend=Backend(), is_connected=True, disconnect=AsyncMock())
-        establish = AsyncMock(side_effect=(old, new))
+        old.connect = AsyncMock()
+        new.connect = AsyncMock()
+        establish = Mock(side_effect=(old, new))
         transport = ESPHomeNoCCCDTransport(
-            SimpleNamespace(address='02:00:00:00:00:01'), client_factory=object,
+            SimpleNamespace(address='02:00:00:00:00:01'), client_factory=establish,
             backend_type=Backend)
-        with patch('awox.esphome_transport._ESPHomeBleakTransportBase._open_client', side_effect=establish):
-            await transport.connect(lambda _: None)
-            closing = asyncio.create_task(transport.disconnect())
-            try:
-                await started.wait()
-                with self.assertRaisesRegex(ConnectionLost, 'cleanup is still pending'):
-                    await transport.connect(lambda _: None)
-                self.assertEqual(establish.await_count, 1)
-                release.set()
-                with self.assertRaises(OSError):
-                    await closing
-                # The failed old client remains owned; an explicit later
-                # connect must close it before establishing its replacement.
-                old.disconnect = AsyncMock()
+        await transport.connect(lambda _: None)
+        closing = asyncio.create_task(transport.disconnect())
+        try:
+            await started.wait()
+            with self.assertRaisesRegex(ConnectionLost, 'cleanup is still pending'):
                 await transport.connect(lambda _: None)
-                old.disconnect.assert_awaited_once()
-                self.assertIs(transport._client, new)
-            finally:
-                release.set()
-                await asyncio.gather(closing, return_exceptions=True)
-                await transport.disconnect()
+            self.assertEqual(establish.call_count, 1)
+            release.set()
+            with self.assertRaises(OSError):
+                await closing
+            # The failed old client remains owned; an explicit later
+            # connect must close it before establishing its replacement.
+            old.disconnect = AsyncMock()
+            await transport.connect(lambda _: None)
+            old.disconnect.assert_awaited_once()
+            self.assertIs(transport._client, new)
+        finally:
+            release.set()
+            await asyncio.gather(closing, return_exceptions=True)
+            await transport.disconnect()

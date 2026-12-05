@@ -156,6 +156,12 @@ Missing or expired observations return `None`. Use
 | `on_advertisement(self, callback: 'Callable[[DiscoveredDevice], None]') -> 'Callable[[], None]'` | Subscribe to incoming proxy advertisement events, returns unsubscribe. |
 | `scan_mesh_devices(self, duration: 'float' = 6.5)` | Discover AwoX advertisements received by this ESPHome proxy. |
 
+### Bluetooth transports
+
+| Method | Meaning |
+| --- | --- |
+| `get_mtu_size(self) -> int \| None` | Read the current ATT MTU on `BleakGattTransport` or `ESPHomeNoCCCDTransport`. Returns `None` when the value is unavailable. Direct BlueZ callers must discover services first. |
+
 ## frames
 
 | Function | Meaning |

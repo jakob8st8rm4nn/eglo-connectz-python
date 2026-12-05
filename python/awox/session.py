@@ -25,7 +25,10 @@ from .status import (
     StatusStore, LampStatus, MeshStatusFrame,
     parse_status_variant, status_query,
 )
-from .transport import GattTransport, ConnectionLost, _observe_task_result
+from .transport import (
+    GattTransport, ConnectionLost, _observe_task_result, _require_cleanup_success,
+    _result_before_deadline, _task_failed, _wait_for_tasks_until,
+)
 from .targets import Lamp, MeshTarget
 
 _LOG = logging.getLogger(__name__)
@@ -77,6 +80,7 @@ class Receipt:
         self._invalidated = False
         self._accept = accept
         self._lamp_status = lamp_status
+        self._observed_status: LampStatus | None = None
         self._received_at: float | None = None
 
     def _written(self):
@@ -101,8 +105,7 @@ class Receipt:
         """Match one notification, using the already matched raw status if present."""
         if n.opcode != self._opcode and not (self._opcode == 0x80 and n.opcode == 0x82):
             return False
-        # Lamp reads validate the transmitted MAC tail in their own filter.
-        if n.opcode in (0x80, 0x82) and raw_status is None and not self._lamp_status:
+        if n.opcode in (0x80, 0x82) and raw_status is None:
             return False
         if self._target is not None:
             address = int.from_bytes(n.payload[:2], "little")
@@ -230,7 +233,6 @@ class AwoXMeshSession:
         self._status_max_age = status_max_age
         self._connection = None
         self._cleanup_task = self._cleanup_owner = None
-        self._ready = False
         self._lifecycle_lock = asyncio.Lock()
         self._connecting_task = None
         self._disconnect_serial = 0
@@ -250,9 +252,7 @@ class AwoXMeshSession:
     @property
     def connected(self) -> bool:
         """Whether the current session connection is available."""
-        return (
-            self._ready and self._connection is not None and self._connection.connected
-        )
+        return self._connection is not None and self._connection.connected
 
     def _clear_observations(self):
         self._statuses.clear()
@@ -281,19 +281,34 @@ class AwoXMeshSession:
                 if token is not None:
                     _provision_scope.reset(token)
 
+    def _retire_connection(self) -> None:
+        # Unpublish synchronously, but keep the link owned until explicit cleanup.
+        if self._connection is not None:
+            self._cleanup_owner, self._connection = self._connection, None
+
+    def _owns_session_connection(self, connection: MeshConnection) -> bool:
+        # Provisioning can still close its original link after a loss.
+        return self._connection is connection or (
+            self._cleanup_task is None and self._cleanup_owner is connection
+        )
+
     def _connection_lost(self):
-        self._ready = False
+        self._retire_connection()
         self._clear_observations()
         self._callback(self._on_disconnect)
 
     def _receive(self, notification: ExtendedNotification) -> None:
+        connection = self._connection
+        disconnect_serial = self._disconnect_serial
         self.notifications_received += 1
         try:
             received_at = asyncio.get_running_loop().time()
             is_status = notification.opcode in (0x80, 0x82)
-            raw_status = parse_status_variant(notification, received_at=received_at) if is_status else None
+            raw_status = parse_status_variant(notification, received_at=time.monotonic()) if is_status else None
             if raw_status is not None and not self._statuses._matches_identity(raw_status):
                 raw_status = None
+            state = (self._statuses._lamp_view(raw_status, include_secondary=True)
+                     if raw_status is not None else None)
             for receipt in tuple(self._receipts):
                 if receipt._future.done():
                     continue
@@ -312,6 +327,10 @@ class AwoXMeshSession:
                         # the waiting request. A later valid reply may arrive.
                         self.notifications_rejected += 1
                         continue
+                if receipt._lamp_status:
+                    if state is None or state.zone == 1:
+                        continue
+                    receipt._observed_status = state
                 receipt._received_at = received_at
                 receipt._future.set_result(notification)
                 # Local replies have no transaction IDs. Never let one
@@ -319,14 +338,21 @@ class AwoXMeshSession:
                 break
             if is_status:
                 if raw_status is not None:
-                    self._mesh_statuses[(raw_status.mesh_id, raw_status.zone_raw)] = raw_status
-                    self._callback(self._on_mesh_status, raw_status)
-                    state = self._statuses._lamp_view(raw_status, include_secondary=True)
+                    key = (raw_status.mesh_id, raw_status.zone_raw)
+                    self._mesh_statuses[key] = raw_status
+                    zone_states = self._statuses._states
                     if state is not None:
                         if state.zone == 1:
-                            self._secondary_zone_statuses[state.mesh_id] = state
+                            zone_states = self._secondary_zone_statuses
+                            zone_states[state.mesh_id] = state
                         else:
                             self._statuses._observe_lamp(state)
+                    self._callback(self._on_mesh_status, raw_status)
+                    if (
+                        self._connection is connection
+                        and self._disconnect_serial == disconnect_serial
+                        and state is not None and zone_states.get(state.mesh_id) is state
+                    ):
                         self._callback(self._on_status, state)
             elif notification.opcode == 0x0B and len(notification.payload) >= 2:
                 attempt = self._provision_attempt
@@ -338,7 +364,8 @@ class AwoXMeshSession:
             elif notification.opcode == 0x52:
                 value = notification.payload[0]
                 self.last_dual_zone_result_code = value if value < 128 else value - 256
-            self._callback(self._on_notification, notification)
+            if self._connection is connection and self._disconnect_serial == disconnect_serial:
+                self._callback(self._on_notification, notification)
         except (ValueError, TypeError, IndexError):
             self.notifications_rejected += 1
 
@@ -408,12 +435,13 @@ class AwoXMeshSession:
         return MeshTarget(self, 0xFFFF)
 
     def _current(self) -> MeshConnection:
-        if not self.connected:
+        connection = self._connection
+        if connection is None or not connection.connected:
             raise ConnectionLost("session must be connected")
         scope = _provision_scope.get()
-        if scope is not None and scope.session is self and scope.connection is not self._connection:
+        if scope is not None and scope.session is self and scope.connection is not connection:
             raise ConnectionLost("provisioning belongs to a replaced connection")
-        return self._connection
+        return connection
 
     async def send(self, frame: ExtendedCommand) -> None:
         """Send one caller-built frame without waiting for a device response."""
@@ -465,7 +493,10 @@ class AwoXMeshSession:
                 raise ConnectionLost("response window belongs to a replaced connection")
             if _deadline is not None and asyncio.get_running_loop().time() >= _deadline:
                 raise _ScheduleDeadlineExpired
-            for pending in self._receipts:
+            now = asyncio.get_running_loop().time()
+            for pending in tuple(self._receipts):
+                if pending._deadline is not None and now >= pending._deadline:
+                    pending._expire()
                 if not pending._future.done() and pending._overlaps(receipt):
                     raise RuntimeError(
                         "an overlapping response operation is already pending"
@@ -569,20 +600,14 @@ class AwoXMeshSession:
     async def read_status(self, mesh_id: int, *, timeout: float = 15.0) -> LampStatus | None:
         """Send one addressed 0x0A request and wait for a new status observation.
 
-        Returns LampStatus or None after timeout. Matching is based on
-        the mesh ID and receive time, because status notifications have no
-        request transaction ID. The passive cache age filter does not apply
-        to a response received since this request. No retries or background queries.
+        Return the first matching LampStatus for the registered device's main
+        state, or None on reply timeout. The read and the cache share the same
+        decoded observation and receive timestamp. A later cache update does
+        not replace the result. The passive cache age filter does not apply.
+        Status notifications have no transaction ID. No retries or background queries.
         """
         if type(mesh_id) is not int or mesh_id not in self._devices:
             raise ValueError("status read requires a registered individual device")
-        observed = None
-
-        def accept_lamp_status(notification: ExtendedNotification) -> bool:
-            nonlocal observed
-            observed = self._statuses._match(notification)
-            return observed is not None
-
         if not _valid_timeout(timeout):
             raise ValueError("timeout must be positive and finite")
         owner = self._current()
@@ -590,9 +615,9 @@ class AwoXMeshSession:
             self._require_same_connection(owner)
             receipt = await self.send_and_track_reply(
                 status_query(mesh_id), 0x80, target=mesh_id, timeout=timeout,
-                _accept=accept_lamp_status, _lamp_status=True,
+                _lamp_status=True,
             )
-            return observed if await receipt.wait() is not None else None
+            return receipt._observed_status if await receipt.wait() is not None else None
 
     async def _write_control_destination(self, destination, command_le, payload):
         """Send a single control command to the explicitly supplied destination."""
@@ -1070,7 +1095,7 @@ class AwoXMeshSession:
                 self._provision_attempt = None
                 try:
                     # The original connection may have changed credentials during setup.
-                    if self._connection is owner:
+                    if self._owns_session_connection(owner):
                         await self.disconnect()
                 finally:
                     _provision_scope.reset(token)
@@ -1083,13 +1108,11 @@ class AwoXMeshSession:
         """
         await self.send(provisioning.remove_from_mesh(destination))
 
-    def _start_connection_cleanup(
-        self, connection: MeshConnection | GattTransport
-    ) -> asyncio.Task:
+    def _start_connection_cleanup(self) -> asyncio.Task:
         # Keep ownership after a caller timeout/cancellation. A new transport
         # must not start until this old connection has actually finished closing.
-        self._cleanup_owner = connection
-        task = asyncio.create_task(connection.disconnect())
+        assert self._cleanup_owner is not None
+        task = asyncio.create_task(self._cleanup_owner.disconnect())
         task.add_done_callback(_observe_task_result)
         self._cleanup_task = task
         return task
@@ -1098,14 +1121,10 @@ class AwoXMeshSession:
         task = self._cleanup_task
         if task is None:
             return
-        if not task.done():
-            raise ConnectionLost("previous connection cleanup is still pending")
-        if task.cancelled() or task.exception() is not None:
-            raise ConnectionLost(
-                "previous connection cleanup failed; call disconnect() explicitly"
-            )
-        self._cleanup_task = None
-        self._cleanup_owner = None
+        _require_cleanup_success(
+            task, "connection cleanup", "failed; call disconnect() explicitly"
+        )
+        self._cleanup_task = self._cleanup_owner = None
 
     async def connect(self, *, timeout: float = 30.0) -> None:
         """Perform a single BLE/session/login attempt; propagate actual failures.
@@ -1138,17 +1157,13 @@ class AwoXMeshSession:
             try:
                 # A physically dropped connection is closed before the next
                 # *explicit* connect() call, never automatically recovered.
-                if self._connection is not None:
-                    old, self._connection = self._connection, None
-                    self._ready = False
-                    cleanup = self._start_connection_cleanup(old)
+                self._retire_connection()
+                if self._cleanup_owner is not None:
+                    cleanup = self._start_connection_cleanup()
                     try:
-                        remaining = max(0.0, deadline - loop.time())
-                        done, _ = await asyncio.wait({cleanup}, timeout=remaining)
-                        if not done:
-                            raise asyncio.TimeoutError(
-                                "previous session cleanup exceeded connect timeout"
-                            )
+                        await _wait_for_tasks_until(
+                            {cleanup}, deadline, "previous session cleanup exceeded connect timeout"
+                        )
                         cleanup.result()
                         self._check_connection_cleanup()
                     except BaseException:
@@ -1174,9 +1189,10 @@ class AwoXMeshSession:
                             not abandoned
                             and requested_serial == self._disconnect_serial
                             and (
-                                (self._connection is connection and self._ready)
+                                self._connection is connection
                                 or (
-                                    self._connecting_task is connecting
+                                    connecting is not None
+                                    and self._connecting_task is connecting
                                     and loop.time() < deadline
                                 )
                             )
@@ -1188,7 +1204,7 @@ class AwoXMeshSession:
                     )
 
                     def lost():
-                        if self._connection is connection and self._ready:
+                        if self._connection is connection:
                             self._connection_lost()
 
                     connection.set_disconnect_observer(lost)
@@ -1211,25 +1227,22 @@ class AwoXMeshSession:
                 # third-party coroutine suppresses CancelledError. Keeping
                 # setup in a separate task makes caller cancellation and the
                 # deadline authoritative without publishing a stale connection.
-                remaining = deadline - loop.time()
-                if remaining <= 0:
+                if loop.time() >= deadline:
                     raise asyncio.TimeoutError(
                         "connection setup timeout exhausted during cleanup"
                     )
                 setup = asyncio.create_task(initialize())
                 try:
-                    done, _ = await asyncio.wait({setup}, timeout=remaining)
-                    if not done:
-                        raise asyncio.TimeoutError("connection setup timeout exhausted")
-                    connection = setup.result()
-                    if loop.time() >= deadline:
-                        raise asyncio.TimeoutError("connection setup timeout exhausted")
+                    connection = await _result_before_deadline(
+                        setup, deadline, "connection setup timeout exhausted"
+                    )
                     if requested_serial != self._disconnect_serial:
                         raise ConnectionLost(
                             "connection attempt superseded by disconnect"
                         )
+                    if not connection.connected:
+                        raise ConnectionLost("AwoX mesh disconnected before publication")
                     self._connection = connection
-                    self._ready = True
                 except BaseException:
                     abandoned = True  # Mark before cancellation can be swallowed.
                     self._clear_observations()
@@ -1248,11 +1261,9 @@ class AwoXMeshSession:
                         if owner is not None:
                             await owner.disconnect()
 
-                    self._cleanup_owner = connection
                     self._cleanup_task = asyncio.create_task(finish_abandoned_setup())
                     self._cleanup_task.add_done_callback(_observe_task_result)
                     setup.cancel()
-                    self._ready = False
                     # One cleanup path for failed, cancelled and late setups.
                     # Give cooperative cleanup its existing bounded grace;
                     # retain ownership if it has to finish in the background.
@@ -1261,6 +1272,7 @@ class AwoXMeshSession:
             finally:
                 if self._connecting_task is connecting:
                     self._connecting_task = None
+                connecting = None
 
     async def disconnect(self, *, wait_for_cleanup: bool = False) -> None:
         """Interrupt any in-progress connect, then close the current session.
@@ -1280,28 +1292,31 @@ class AwoXMeshSession:
             self._clear_observations()
             connecting = self._connecting_task
             if connecting is not None and connecting is not asyncio.current_task():
+                # The lifecycle lock still protects the opening task until it
+                # hands its resources to cleanup. Do not interrupt that handoff
+                # by cancelling it again from another disconnect caller.
+                self._connecting_task = None
                 connecting.cancel()  # Let connect() run its existing cleanup.
         async with self._lifecycle_lock:
             if scope is not None and scoped_close:
-                if self._connection is not scope.connection:
+                if not self._owns_session_connection(scope.connection):
                     return
                 self._disconnect_serial += 1
                 self._clear_observations()
-            connection, self._connection = self._connection, None
-            self._ready = False
-            if connection is not None:
-                cleanup = self._start_connection_cleanup(connection)
-            else:
-                cleanup = self._cleanup_task
-                if cleanup is None:
+            self._retire_connection()
+            cleanup = self._cleanup_task
+            if cleanup is None:
+                if self._cleanup_owner is None:
                     return
+                cleanup = self._start_connection_cleanup()
+            else:
                 # Pending cleanup retains ownership. The caller can wait for
                 # that same task or keep the default prompt return.
                 if connecting is not None or not cleanup.done():
                     if not wait_for_cleanup:
                         return
-                elif cleanup.cancelled() or cleanup.exception() is not None:
-                    cleanup = self._start_connection_cleanup(self._cleanup_owner)
+                elif _task_failed(cleanup):
+                    cleanup = self._start_connection_cleanup()
             # Cancelling this waiter cannot discard ownership of old resources.
             await asyncio.shield(cleanup)
             self._check_connection_cleanup()

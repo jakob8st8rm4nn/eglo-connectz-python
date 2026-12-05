@@ -13,13 +13,19 @@ The flat package separates pure protocol functions from communication:
    cleanup. Each channel has its own queue by default; callers may explicitly
    pass the same `GattQueue` to several channels to serialize their operations.
    Independent `AwoXMeshSession` connections do not share a global GATT lock.
-   ESPHome-specific client/backend handling stays in the adapter.
+   BlueZ- and ESPHome-specific Bluetooth handling stays in the transports.
 5. `MeshConnection` owns the channel and active session key. One `connect()`
    performs one login attempt and receive activation, never provisioning.
 6. `AwoXMeshSession` owns observations and bounded response receipts. `Lamp`
    and `MeshTarget` are thin targets with no connection or independent cache.
 
 The same session exposes lighting, status and direct-device setup operations.
+
+Both Bleak transport entry points use the same client lifecycle. The automatic
+entry point delegates route preparation and local reception to BlueZ support,
+and proxy notifications and teardown to ESPHome support. Each support component
+finishes the resources it owns. The shared transport checks the ATT MTU and
+discards results from a connection that changed during the read.
 
 ## Bluetooth receive activation
 
@@ -29,9 +35,16 @@ connection setup before the first Pair write.
 
 The Android APK enables notifications on characteristic `1911` by writing
 the CCCD descriptor `2902`. `ESPHomeNoCCCDTransport` subscribes through the
-ESPHome API without a CCCD write. Custom GATT transports provide their own
-subscription mechanism. After subscribing, `MeshConnection` writes `0x01`
-to characteristic `1911` as part of receive activation.
+ESPHome API without a CCCD write. The BlueZ transport uses standard notifications
+when available and passive HCI reception for the known mislabeled descriptor.
+After subscribing, `MeshConnection` writes `0x01` to characteristic `1911` as part
+of receive activation.
+
+Each transport subscription has a shared identity tied to its BLE client.
+Stopping it or detecting that its target changed invalidates delivery. The
+selected support component retains the original registration until it can
+complete cleanup. A late callback or queued stop cannot affect a replacement
+subscription.
 
 ## One write
 
@@ -82,7 +95,8 @@ A queued convenience operation or a later schedule part raises
 `ConnectionLost` if its original connection closes or is replaced before sending.
 
 Only one owner may use a transport/channel. A dropped connection invalidates
-old status, response windows and session-key use. Technical cleanup retains
+old status, response windows and session-key use before technical cleanup
+finishes. Technical cleanup retains
 ownership until it succeeds; an abandoned backend task cannot silently become
 a new live session. Explicit reconnect is possible once cleanup is confirmed.
 After a proxy loss, the ESPHome transport can finish local cleanup even if
@@ -92,7 +106,11 @@ it afterward. The wrapper must have released its scanner association. For a
 general API connection error, the proxy API must also report disconnection.
 Explicit reconnect remains the application's decision.
 
-These protections do not add application-level retries.
+During local BlueZ setup, the transport waits for Bleak's final connect result.
+Bleak can report an early link loss and recover within the same call. Once that
+call completes successfully, disconnect notifications are forwarded immediately.
+The application decides when to reconnect after a failed setup or an established
+link loss.
 
 A custom `GattTransport` must coordinate overlapping `connect()` and
 `disconnect()` calls. After `disconnect()` returns successfully, an attempt

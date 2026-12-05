@@ -1,6 +1,7 @@
 """Offline tests of the real new connection/session path with a fake GATT peer."""
 import asyncio
 import unittest
+from unittest.mock import patch
 
 from awox import AwoXMeshSession, Credentials, ConnectionLost
 from awox.authentication import derive_session_key
@@ -353,9 +354,9 @@ class SessionOperations(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.transport.writes, [])
         with self.assertRaises(ValueError):
             lamp.get_status(True)
-        self.session._status_max_age = .000001
-        await asyncio.sleep(.001)
-        self.assertIsNone(lamp.get_status(1))
+        self.session._status_max_age = 1
+        with patch('awox.session.time.monotonic', return_value=last_valid.received_monotonic + 2):
+            self.assertIsNone(lamp.get_status(1))
         self.session._status_max_age = None
         await self.session.disconnect()
         self.assertIsNone(lamp.get_status(0))
@@ -387,7 +388,7 @@ class SessionOperations(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(status.candle_active)
         self.assertIsNone(status.zone)
         self.assertEqual(status.provisioning_state_code, 0x60)
-        self.assertIsNotNone(self.session.get_status(ID))
+        self.assertIs(self.session.get_status(ID), status)
 
     async def test_read_compact_status_uses_temperature_percentage_and_status_bits(self):
         self.transport.writes.clear()
@@ -405,6 +406,7 @@ class SessionOperations(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.hs_raw, (hue, 190) if hue is not None else None)
                 self.assertEqual(result.color_cycle_active, mode == 0x07)
                 self.assertEqual(result.provisioning_state_code, 0x60)
+                self.assertIs(self.session.get_status(ID), result)
 
         self.assertEqual(self.commands(), [bytes.fromhex("0a3412")] * 3)
         self.transport.reply = (0x82, payload[:7] + b"\x00" + payload[8:])
@@ -412,11 +414,11 @@ class SessionOperations(unittest.IsolatedAsyncioTestCase):
 
 
     async def test_duplicate_pending_window_is_rejected_before_second_write(self):
-        r = await self.session.send_and_track_reply(groups.get_mesh_groups(ID), 0x08, target=ID, timeout=.01)
+        r = await self.session.send_and_track_reply(groups.get_mesh_groups(ID), 0x08, target=ID, timeout=1)
         with self.assertRaises(RuntimeError):
             await self.session.send_and_track_reply(groups.get_mesh_groups(ID), 0x08, target=ID, timeout=.01)
         self.assertEqual(len(self.commands()), 1)
-        await r.wait()
+        await r.wait(timeout=.01)
 
     async def test_enabled_schedule_read_masks_flag_before_routine_match(self):
         self.transport.reply = (0x35, bytes.fromhex('341285810000ff0001144d0111'))

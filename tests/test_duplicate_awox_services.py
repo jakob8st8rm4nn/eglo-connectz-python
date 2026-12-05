@@ -1,10 +1,11 @@
 """Keep actual service instances intact when recognizing the login service."""
 from types import SimpleNamespace
 import unittest
+from _bleak_test_support import seed_client
 from awox.frames import SERVICE_UUID, PAIR_UUID, COMMAND_UUID, NOTIFY_UUID
 from awox.authentication import Credentials
 from awox.connection import MeshConnection as MeshSession
-from awox.esphome_transport import _ESPHomeBleakTransportBase
+from awox._bleak_client import _BleakClientTransport
 from awox.transport import MissingCharacteristic
 
 def service(*uuids):
@@ -27,14 +28,14 @@ class Client:
     async def disconnect(self):
         self.is_connected = False
 
-class Transport(_ESPHomeBleakTransportBase):
+class Transport(_BleakClientTransport):
 
     def __init__(self, services):
         super().__init__(SimpleNamespace(address='11:22:33:44:55:66'))
         self.test_client = Client(services)
 
     async def connect(self, callback):
-        self._client = self.test_client
+        seed_client(self, self.test_client)
 
 class DuplicateServiceTests(unittest.IsolatedAsyncioTestCase):
 

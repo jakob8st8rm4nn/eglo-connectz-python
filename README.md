@@ -1,8 +1,9 @@
 # EGLO connect.z Python
 
 An unofficial Python library for discovering, controlling and provisioning
-EGLO connect.z devices over Bluetooth via ESPHome proxies. It provides typed
-commands, low-level frame builders and decoders for replies and advertisements.
+EGLO connect.z devices over Bluetooth through ESPHome proxies or a local Linux
+adapter. It provides typed commands, low-level frame builders and decoders for
+replies and advertisements.
 
 The implementation is based on protocol analysis of AwoX HomeControl Android
 1.14.10 and 1.14.11. Device features vary by model. The project is independent of
@@ -15,6 +16,7 @@ Clone this repository and run one of these commands from its root.
 | Use | Command |
 | --- | --- |
 | Connect through an ESPHome Bluetooth proxy | `python -m pip install ".[esphome]"` |
+| Connect through a local Linux adapter | `python -m pip install ".[bluez]"` |
 | Work with protocol codecs offline | `python -m pip install .` |
 
 The base package supports Python 3.10 and later. The ESPHome dependency check
@@ -23,10 +25,9 @@ The distribution is named `awox-mesh-reconstruction`. Import it as `awox`.
 
 ## First connection
 
-Start with [Getting started](documentation/GETTING_STARTED.md) to obtain the
-proxy settings, mesh credentials and device identity. Then try
-[Example 06](examples/app_06_read_status.py) to connect and query a lamp without
-changing its settings.
+[Getting started](documentation/GETTING_STARTED.md) shows how to query a lamp
+over a local Linux adapter or an ESPHome proxy. For ESPHome, you can also run
+[Example 06](examples/app_06_read_status.py).
 
 After opening a session, a typical interaction looks like this:
 

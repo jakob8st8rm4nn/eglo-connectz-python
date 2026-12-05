@@ -4,11 +4,11 @@ Sources: n7.a.a/b/c, c0.i1.n/s, n7.f.<init>/a/c, n7.f.b.run and
 g7.a.onScanResult. No Bluetooth operations or inferred device-model catalogue.
 """
 
-import math
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Mapping
 from .model_properties import _is_light_model
+from ._validation import _valid_observation_timestamp
 
 AWOX_VENDOR = b"\x60\x01"
 APPLE_VENDOR = b"\x4c\x00"
@@ -364,9 +364,7 @@ class AdvertisementRecord:
         seen = received_monotonic
         if seen is None:
             seen = getattr(info, "time", None)
-        if type(seen) not in (int, float) or (
-            type(seen) is float and not math.isfinite(seen)
-        ):
+        if not _valid_observation_timestamp(seen):
             seen = None
         connectable = getattr(info, "connectable", None)
         if type(connectable) is not bool:

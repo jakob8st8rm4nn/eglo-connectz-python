@@ -14,6 +14,11 @@ def _valid_timeout(value, *, maximum=None) -> bool:
         return False  # Python integers need not fit the float used by timers.
 
 
+def _valid_observation_timestamp(value) -> bool:
+    """Scanner timestamps: preserve integers, reject non-finite floats and other types."""
+    return type(value) is int or (type(value) is float and math.isfinite(value))
+
+
 def _validate_received_at(value):
     """Accept None or a finite numeric monotonic timestamp, including zero."""
     if value is None:

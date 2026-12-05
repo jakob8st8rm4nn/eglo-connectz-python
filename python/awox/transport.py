@@ -11,12 +11,13 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import Callable, Protocol
 
-from .frames import SERVICE_UUID, PAIR_UUID, COMMAND_UUID
+from .frames import SERVICE_UUID, PAIR_UUID, COMMAND_UUID, NOTIFY_UUID
 from ._validation import _valid_timeout
 
 from .advertisements import AdvertisementRecord
 
 CCCD_UUID = "00002902-0000-1000-8000-00805f9b34fb"
+_REQUIRED_MESH_CHARACTERISTICS = frozenset((PAIR_UUID, COMMAND_UUID, NOTIFY_UUID))
 
 
 class CommunicationError(Exception):
@@ -30,7 +31,7 @@ class ConnectionLost(CommunicationError):
 
 
 class GattOperationTimeout(CommunicationError):
-    """A queued GATT operation exceeded its local deadline."""
+    """A GATT operation exceeded its deadline after acquiring the queue lock."""
     status = 257
 
 
@@ -68,9 +69,62 @@ def _observe_task_result(task: asyncio.Task) -> None:
         task.exception()
 
 
-def _read_bytes(value) -> bytes:
+async def _wait_for_tasks(tasks, timeout, message) -> None:
+    """Bound a wait without cancelling the tasks or consuming their results."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    await _wait_for_tasks_until(tasks, deadline, message)
+
+
+async def _wait_for_tasks_until(tasks, deadline, message) -> None:
+    """Wait for completion within an existing monotonic time budget."""
+    loop = asyncio.get_running_loop()
+    while True:
+        _, pending = await asyncio.wait(tasks, timeout=max(0.0, deadline - loop.time()))
+        if not pending:
+            return
+        if loop.time() >= deadline:
+            raise asyncio.TimeoutError(message)
+        tasks = pending
+
+
+async def _result_before_deadline(task, deadline, message):
+    """Wait for a result without cancelling the task on timeout or caller cancellation."""
+    await _wait_for_tasks_until({task}, deadline, message)
+    result = task.result()
+    if asyncio.get_running_loop().time() >= deadline:
+        raise asyncio.TimeoutError(message)
+    return result
+
+
+async def _await_operation_with_timeout(operation, *, timeout):
+    """Bound an owned operation without losing caller cancellation on Python 3.10."""
+    task = asyncio.create_task(operation)
+    try:
+        await _wait_for_tasks({task}, timeout, "Bluetooth operation timed out")
+    except (asyncio.CancelledError, asyncio.TimeoutError):
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+    return task.result()
+
+
+def _task_failed(task: asyncio.Task) -> bool:
+    """Whether a completed task was cancelled or failed; never call on pending work."""
+    return task.cancelled() or task.exception() is not None
+
+
+def _require_cleanup_success(task, resource, failure="failed") -> None:
+    """Reject unresolved cleanup before admitting a new connection."""
+    if task is not None:
+        if not task.done():
+            raise ConnectionLost(f"previous {resource} is still pending")
+        if _task_failed(task):
+            raise ConnectionLost(f"previous {resource} {failure}")
+
+
+def _gatt_bytes(value, *, message="GATT read result must be bytes-like") -> bytes:
     if not isinstance(value, (bytes, bytearray, memoryview)):
-        raise TypeError("GATT read result must be bytes-like")
+        raise TypeError(message)
     return bytes(value)
 
 
@@ -137,6 +191,37 @@ class GattQueue:
         self.lock = asyncio.Lock()
 
 
+def _validate_operation(operation, notification, before_write) -> bytes | None:
+    """Validate local arguments and snapshot write data before queue acquisition."""
+    if before_write is not None and not callable(before_write):
+        raise TypeError("before_write callback must be callable")
+    if not isinstance(operation, GattOperation):
+        raise TypeError("operation must be GattOperation")
+    # Local argument mistakes have not touched the radio and must not
+    # later be mistaken for I/O failures that require disconnection.
+    if type(operation.kind) is not OperationKind:
+        raise ValueError("operation kind must be an OperationKind value")
+    if operation.kind == OperationKind.MTU:
+        if type(operation.mtu) is not int or not 23 <= operation.mtu <= 517:
+            raise ValueError("MTU must be an integer in 23..517")
+    elif operation.characteristic is None:
+        raise ValueError("characteristic is required")
+    elif not isinstance(operation.characteristic, str) or not operation.characteristic:
+        raise ValueError("characteristic must be a nonempty UUID string")
+    if operation.kind == OperationKind.WRITE:
+        if not isinstance(operation.data, (bytes, bytearray, memoryview)):
+            raise TypeError("GATT write data must be bytes-like")
+        if type(operation.response) is not bool:
+            raise TypeError("GATT write response must be bool")
+        return bytes(operation.data)
+    if operation.kind == OperationKind.ENABLE_NOTIFY:
+        if notification is None:
+            raise ValueError("notification callback is required")
+        if not callable(notification):
+            raise TypeError("notification callback must be callable")
+    return None
+
+
 class GattChannel:
     """One stateful GATT channel with a per-channel or explicitly shared queue.
 
@@ -158,16 +243,23 @@ class GattChannel:
         self.active = False
         self._connecting_generation: int | None = None
         self._operation: asyncio.Task | None = None
+        self._operation_invalidated: asyncio.Future[None] | None = None
         self._closing_task: asyncio.Task | None = None
+        self._closing_deadline: float | None = None
         # Each notify registration has its own lifetime on this channel.
         # A still-queued callback must not survive stop/re-subscribe.
-        self._notify_versions: dict[str, int] = {}
+        self._notify_tokens: dict[str, object] = {}
 
     def invalidate(self) -> None:
         """Invalidate the current channel generation and cancel its active operation."""
+        was_active = self.active
         self.generation += 1
         self.active = False
-        if self._operation is not None:
+        self._notify_tokens.clear()
+        invalidated = self._operation_invalidated
+        if invalidated is not None and not invalidated.done():
+            invalidated.set_result(None)
+        if was_active and self._operation is not None:
             self._operation.cancel()
 
     async def connect(self, disconnected: DisconnectCallback) -> None:
@@ -184,16 +276,9 @@ class GattChannel:
             raise ConnectionLost(
                 "previous GATT operation is still pending on this channel"
             )
-        if self._closing_task is not None:
-            if not self._closing_task.done():
-                raise ConnectionLost("previous transport disconnect is still pending")
-            if (
-                self._closing_task.cancelled()
-                or self._closing_task.exception() is not None
-            ):
-                raise ConnectionLost(
-                    "previous transport disconnect did not complete successfully"
-                )
+        _require_cleanup_success(
+            self._closing_task, "transport disconnect", "did not complete successfully"
+        )
         # Replacing a physical connection also cancels any WRITE/READ still
         # running on the previous one. Changing only the generation would
         # reject its result but could allow its backend I/O on the new link.
@@ -214,27 +299,29 @@ class GattChannel:
             self.active = True
         except BaseException:
             # Close/disconnect may already have invalidated this attempt.
-            # Preserve that generation and clean up its late result below.
             if generation == self.generation:
                 self.invalidate()
+            # A completed earlier disconnect cannot cover a late link.
+            # An ongoing disconnect is shared until it confirms closure.
+            if (self._closing_task is not None and self._closing_task.done()
+                    and not _task_failed(self._closing_task)):
+                self._closing_task = None
+            try:
+                await self.close()
+            except Exception:
+                pass  # Preserve the connect error; retain failed cleanup.
             raise
         finally:
-            try:
-                if generation != self.generation:
-                    # A completed earlier disconnect cannot cover a late link.
-                    # An ongoing disconnect is shared until it confirms closure.
-                    if self._closing_task is not None and self._closing_task.done():
-                        if (
-                            not self._closing_task.cancelled()
-                            and self._closing_task.exception() is None
-                        ):
-                            self._closing_task = None
-                    try:
-                        await self.close()
-                    except Exception:
-                        pass  # Preserve the connect error; retain failed cleanup.
-            finally:
-                self._connecting_generation = None
+            self._connecting_generation = None
+
+    async def _wait_for_worker_cleanup(self, deadline: float) -> None:
+        """Wait for the channel's own residual backend I/O, not another layer's tasks."""
+        operation = self._operation
+        if operation is not None and not operation.done():
+            await _wait_for_tasks_until(
+                {operation}, deadline,
+                "mesh connection cleanup is still pending",
+            )
 
     async def close(self) -> None:
         """Invalidate immediately; bound cleanup without overlapping reconnect.
@@ -245,200 +332,217 @@ class GattChannel:
         A successful close is reused until another physical connect attempt;
         a late connect result requires cleanup after any earlier completed close.
         """
+        await self._wait_for_close(self._start_close())
+
+    def _start_close(self, on_loss=None) -> asyncio.Task:
         self.invalidate()
         task = self._closing_task
-        if task is None or (
-            task.done() and (task.cancelled() or task.exception() is not None)
-        ):
-            task = asyncio.create_task(self.transport.disconnect())
+        if task is None or (task.done() and _task_failed(task)):
+            async def disconnect():
+                self._closing_task = asyncio.current_task()
+                if on_loss is not None:
+                    on_loss()
+                await self.transport.disconnect()
+
+            self._closing_deadline = asyncio.get_running_loop().time() + self.operation_timeout
+            task = asyncio.create_task(disconnect())
             task.add_done_callback(_observe_task_result)
             self._closing_task = task
-        # Cancelling one close() waiter must not cancel shared cleanup before
-        # it even starts, or interrupt another close() waiting for the same task.
-        done, _ = await asyncio.wait({task}, timeout=self.operation_timeout)
-        if not done:
-            task.cancel()
+        return task
+
+    async def _wait_for_close(self, task: asyncio.Task) -> None:
+        # One deadline belongs to the actual cleanup, independent of how long
+        # individual callers choose to wait. After requesting cancellation,
+        # keep observing that same task; another timeout must not cancel it again.
+        loop = asyncio.get_running_loop()
+        deadline = self._closing_deadline if self._closing_task is task else None
+        wait_until = loop.time() + self.operation_timeout
+        if deadline is not None:
+            wait_until = min(wait_until, deadline)
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=max(0.0, wait_until - loop.time()))
+            if done:
+                break
+            # The event loop may wake a timer before its absolute deadline.
+            if loop.time() < wait_until:
+                continue
+            if (self._closing_task is task and self._closing_deadline is not None
+                    and loop.time() >= self._closing_deadline):
+                self._closing_deadline = None
+                task.cancel()
             raise asyncio.TimeoutError("transport disconnect exceeded cleanup timeout")
         if task.cancelled():
             raise ConnectionLost("transport disconnect was cancelled; outcome unknown")
         task.result()
+
+    async def _wait_for_operation(self, task, invalidated, deadline):
+        """Wait for a worker or its loss signal without cancelling either."""
+        loop = asyncio.get_running_loop()
+        # wait() does not propagate child cancellation as cancellation
+        # of this caller. This distinguishes an invalidated connection
+        # from explicit caller cancellation, including simultaneous ones,
+        # without relying on Task.cancelling() (Python >=3.11).
+        while True:
+            done, _ = await asyncio.wait(
+                {task, invalidated}, timeout=max(0.0, deadline - loop.time()),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if done:
+                break
+            if loop.time() >= deadline:
+                raise asyncio.TimeoutError()
+        if not task.done() or task.cancelled():
+            raise ConnectionLost("connection invalidated during GATT operation")
+        return task.result()
+
+    def _is_active_generation(self, generation: int) -> bool:
+        return self.active and generation == self.generation
+
+    async def _invoke_operation(self, operation, notification, write_data,
+                                generation, prepare_write):
+        """Publish the worker before calling the backend."""
+        self._operation = asyncio.current_task()
+        if not self._is_active_generation(generation):
+            raise ConnectionLost("connection changed before GATT operation")
+        characteristic = operation.characteristic
+        if operation.kind == OperationKind.MTU:
+            return await self.transport.request_mtu(operation.mtu)
+        if operation.kind == OperationKind.READ:
+            return _gatt_bytes(await self.transport.read(characteristic))
+        if operation.kind == OperationKind.WRITE:
+            # Run preparation only after queue acquisition, immediately before WRITE.
+            if prepare_write is not None and not prepare_write():
+                return
+            if not self._is_active_generation(generation):
+                raise ConnectionLost("connection changed before GATT write")
+            return await self.transport.write(
+                characteristic, write_data, operation.response
+            )
+        if operation.kind == OperationKind.ENABLE_NOTIFY:
+            key = characteristic.lower()
+            token = object()
+            self._notify_tokens[key] = token
+
+            def guarded(data):
+                if (
+                    self._is_active_generation(generation)
+                    and self._notify_tokens.get(key) is token
+                ):
+                    packet = _notification_bytes(data)
+                    if packet is not None:
+                        notification(packet)
+
+            return await self.transport.start_notify(characteristic, guarded)
+        if operation.kind == OperationKind.DISABLE_NOTIFY:
+            self._notify_tokens.pop(characteristic.lower(), None)
+            return await self.transport.stop_notify(characteristic)
+        raise ValueError("unknown GATT operation")
+
+    def _operation_finished(self, task: asyncio.Task) -> None:
+        _observe_task_result(task)
+        if self._operation is task:
+            self._operation = None
 
     async def execute(
         self,
         operation: GattOperation,
         notification: NotificationCallback | None = None,
         *,
-        before_write: Callable[[], None] | None = None
+        before_write: Callable[[], None] | None = None,
+        _on_loss: DisconnectCallback | None = None,
     ):
-        # Reject malformed write hooks before entering the GATT queue. An
-        # invalid caller callback must not be treated as a backend I/O failure
-        # and must not close an otherwise healthy BLE connection.
         """Validate and execute one GATT operation under the shared queue."""
-        if before_write is not None and not callable(before_write):
-            raise TypeError("before_write callback must be callable")
-        if not isinstance(operation, GattOperation):
-            raise TypeError("operation must be GattOperation")
-        # Local argument mistakes have not touched the radio and must not
-        # later be mistaken for I/O failures that require disconnection.
-        if type(operation.kind) is not OperationKind:
-            raise ValueError("operation kind must be an OperationKind value")
-        if operation.kind == OperationKind.MTU:
-            if type(operation.mtu) is not int or not 23 <= operation.mtu <= 517:
-                raise ValueError("MTU must be an integer in 23..517")
-        else:
-            if operation.characteristic is None:
-                raise ValueError("characteristic is required")
-            if (
-                not isinstance(operation.characteristic, str)
-                or not operation.characteristic
-            ):
-                raise ValueError("characteristic must be a nonempty UUID string")
-        write_data = None
-        if operation.kind == OperationKind.WRITE:
-            if not isinstance(operation.data, (bytes, bytearray, memoryview)):
-                raise TypeError("GATT write data must be bytes-like")
-            if type(operation.response) is not bool:
-                raise TypeError("GATT write response must be bool")
-            write_data = bytes(operation.data)
-        if operation.kind == OperationKind.ENABLE_NOTIFY:
-            if notification is None:
-                raise ValueError("notification callback is required")
-            if not callable(notification):
-                raise TypeError("notification callback must be callable")
+        # Local validation errors must not close an otherwise healthy link.
+        write_data = _validate_operation(operation, notification, before_write)
         generation = self.generation
-        async with self.queue.lock:
-            if not self.active or generation != self.generation:
-                raise ConnectionLost("GATT operation belongs to a closed connection")
-            hook_failed = False
-            hook_cancellation = None
+        cleanup = None
+        try:
+            async with self.queue.lock:
+                if not self._is_active_generation(generation):
+                    raise ConnectionLost("GATT operation belongs to a closed connection")
+                hook_error = None
 
-            async def invoke():
-                nonlocal hook_failed, hook_cancellation
-                characteristic = operation.characteristic
-                if operation.kind == OperationKind.MTU:
-                    return await self.transport.request_mtu(operation.mtu)
-                if operation.kind == OperationKind.READ:
-                    return _read_bytes(await self.transport.read(characteristic))
-                if operation.kind == OperationKind.WRITE:
-                    # Activate an ACK waiter / timestamp only after both the
-                    # controller lock and GATT queue have been acquired.
-                    # There is no await between this marker and starting WRITE.
-                    if before_write is not None:
+                prepare_write: Callable[[], bool] | None = None
+                if operation.kind == OperationKind.WRITE and before_write is not None:
+                    def invoke_write_hook():
+                        nonlocal hook_error
                         try:
                             before_write()
-                        except asyncio.CancelledError as error:
-                            # Return normally from the worker: no BLE I/O
-                            # began. Deliver this local cancellation in the
-                            # caller, separately from cancellation of its wait.
-                            hook_failed = True
-                            hook_cancellation = error
-                            return
-                        except Exception:
-                            hook_failed = True
+                        except (Exception, asyncio.CancelledError) as error:
+                            hook_error = error
+                            # Return local cancellation to the caller, not the Task.
+                            if isinstance(error, asyncio.CancelledError):
+                                return False
                             raise
-                    if not self.active or generation != self.generation:
-                        raise ConnectionLost("connection changed before GATT write")
-                    return await self.transport.write(
-                        characteristic, write_data, operation.response
-                    )
-                if operation.kind == OperationKind.ENABLE_NOTIFY:
-                    key = characteristic.lower()
-                    version = self._notify_versions.get(key, 0) + 1
-                    self._notify_versions[key] = version
+                        return True
 
-                    def guarded(data):
-                        if (
-                            self.active
-                            and generation == self.generation
-                            and self._notify_versions.get(key) == version
-                        ):
-                            packet = _notification_bytes(data)
-                            if packet is not None:
-                                notification(packet)
+                    prepare_write = invoke_write_hook
 
-                    return await self.transport.start_notify(characteristic, guarded)
-                if operation.kind == OperationKind.DISABLE_NOTIFY:
-                    key = characteristic.lower()
-                    self._notify_versions[key] = self._notify_versions.get(key, 0) + 1
-                    return await self.transport.stop_notify(characteristic)
-                raise ValueError("unknown GATT operation")
-
-            deadline = asyncio.get_running_loop().time() + self.operation_timeout
-            task = asyncio.create_task(invoke())
-            self._operation = task
-            try:
-                # wait() does not propagate child cancellation as cancellation
-                # of this caller. This distinguishes an invalidated connection
-                # from explicit caller cancellation, including simultaneous ones,
-                # without relying on Task.cancelling() (Python >=3.11).
-                done, _ = await asyncio.wait({task}, timeout=self.operation_timeout)
-                if not done:
-                    raise asyncio.TimeoutError()
-                if task.cancelled():
-                    raise ConnectionLost("connection invalidated during GATT operation")
-                result = task.result()
-                if (
-                    hook_cancellation is None
-                    and asyncio.get_running_loop().time() >= deadline
-                ):
-                    raise asyncio.TimeoutError()
-                if not self.active or generation != self.generation:
-                    raise ConnectionLost(
-                        "connection changed before operation completed"
-                    )
-                if hook_cancellation is None:
-                    return result
-            except asyncio.TimeoutError as error:
-                if hook_failed:
-                    raise  # Local preparation failed before any Bluetooth I/O.
-                if generation == self.generation:
-                    try:
-                        await self.close()
-                    except Exception:
-                        pass  # preserve the watchdog error even when cleanup fails
-                raise GattOperationTimeout(
-                    "GATT watchdog invalidated stalled channel"
-                ) from error
-            except asyncio.CancelledError:
-                # Cancelled callers also invalidate in-flight work: a later BLE
-                # completion must not be accepted as a subsequent request's reply.
-                if self.active and generation == self.generation:
-                    try:
-                        await self.close()
-                    except Exception:
-                        pass
-                raise
-            except Exception as error:
-                # A disconnect may invalidate this task before its waiter runs.
-                # Never let cleanup of that old task close a new connection.
-                # Only the portable MTU request is known to be unsupported
-                # without touching GATT. Other backend failures still close.
-                if (
-                    generation == self.generation
-                    and not hook_failed
-                    and not (
-                        operation.kind == OperationKind.MTU
-                        and isinstance(error, NotImplementedError)
-                    )
-                ):
-                    try:
-                        await self.close()
-                    except Exception:
-                        pass  # preserve the original backend failure
-                raise
-            finally:
-                # Cancellation can finish later and itself raise a backend
-                # error. Observe that result without extending the deadline.
-                def observe_completion(finished):
-                    _observe_task_result(finished)
-                    if self._operation is finished:
-                        self._operation = None
-
-                task.add_done_callback(observe_completion)
-            if hook_cancellation is not None:
-                # Outside the caller-cancellation handler, which must still
-                # invalidate genuinely interrupted GATT work.
-                raise hook_cancellation
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + self.operation_timeout
+                invalidated = loop.create_future()
+                # Publish the loss signal before an eager worker can run.
+                self._operation_invalidated = invalidated
+                task = asyncio.create_task(self._invoke_operation(
+                    operation, notification, write_data, generation,
+                    prepare_write,
+                ))
+                self._operation = task
+                try:
+                    result = await self._wait_for_operation(task, invalidated, deadline)
+                    if hook_error is None and loop.time() >= deadline:
+                        raise asyncio.TimeoutError()
+                    if not self._is_active_generation(generation):
+                        raise ConnectionLost(
+                            "connection changed before operation completed"
+                        )
+                    if hook_error is None:
+                        return result
+                except asyncio.CancelledError:
+                    # Cancelled callers also invalidate in-flight work: a later BLE
+                    # completion must not be accepted as a subsequent request's reply.
+                    if self._is_active_generation(generation):
+                        cleanup = self._start_close(_on_loss)
+                    raise
+                except Exception as error:
+                    # Local hook failures have not touched BLE. Otherwise close
+                    # only this generation, except for unsupported portable MTU.
+                    if hook_error is not None:
+                        raise
+                    timed_out = isinstance(error, asyncio.TimeoutError)
+                    if generation == self.generation and (
+                        timed_out or not (
+                            operation.kind == OperationKind.MTU
+                            and isinstance(error, NotImplementedError)
+                        )
+                    ):
+                        cleanup = self._start_close(_on_loss)
+                    if timed_out:
+                        raise GattOperationTimeout(
+                            "GATT watchdog invalidated stalled channel"
+                        ) from error
+                    raise
+                finally:
+                    # Cancellation can finish later and itself raise a backend
+                    # error. Observe that result without extending the deadline.
+                    if task.done():
+                        self._operation_finished(task)
+                    else:
+                        task.add_done_callback(self._operation_finished)
+                    invalidated.cancel()
+                    if self._operation_invalidated is invalidated:
+                        self._operation_invalidated = None
+                # Outside the caller-cancellation handler: only local cancellation
+                # reaches here, since other hook errors are raised by the worker.
+                raise hook_error
+        finally:
+            # The invalid channel retains its worker and close task. Other
+            # channels may use the queue while this link is being torn down.
+            if cleanup is not None:
+                try:
+                    await self._wait_for_close(cleanup)
+                except Exception:
+                    pass  # The operation's original failure takes precedence.
 
 
 @dataclass(frozen=True)

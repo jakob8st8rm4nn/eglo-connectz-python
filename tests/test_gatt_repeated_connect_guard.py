@@ -38,6 +38,32 @@ class CountingBackend:
 
 
 class RepeatedConnectGuardTests(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(hasattr(asyncio, "eager_task_factory"), "requires eager tasks")
+    async def test_eager_worker_blocks_reconnect_before_backend_unwinds(self):
+        backend = CountingBackend()
+        channel = GattChannel(backend)
+        attempts = []
+        await channel.connect(lambda _: None)
+
+        async def write(*_args):
+            backend.callbacks[0](8)
+            attempts.append(asyncio.create_task(channel.connect(lambda _: None)))
+            await asyncio.sleep(0)
+
+        backend.write = write
+        loop = asyncio.get_running_loop()
+        previous = loop.get_task_factory()
+        loop.set_task_factory(asyncio.eager_task_factory)
+        try:
+            with self.assertRaises(ConnectionLost):
+                await channel.execute(GattOperation(OperationKind.WRITE, "1911", b"\x01", True))
+            with self.assertRaises(ConnectionLost):
+                await attempts[0]
+            self.assertEqual(backend.events.count("connect"), 1)
+        finally:
+            loop.set_task_factory(previous)
+            await channel.close()
+
     async def test_duplicate_connect_leaves_original_link_and_callback_intact(self):
         backend = CountingBackend()
         channel = GattChannel(backend)

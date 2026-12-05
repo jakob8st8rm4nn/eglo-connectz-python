@@ -51,7 +51,7 @@ _COLOR_TEMPERATURE_RANGES_KELVIN = MappingProxyType({
 })
 
 
-_MODELS = (
+_MODEL_NAMES = (
     "E2G-ZMB-RGB-TW",
     "EBF-RGB-ZMB",
     "EBF-RGB-ZMB-CLB",
@@ -103,7 +103,7 @@ _MODELS = (
 )
 
 # Immutable internal mapping, constructed once without I/O.
-_MODELS = MappingProxyType({name: AwoXModel(name, "modern") for name in _MODELS})
+_MODELS = MappingProxyType({name: AwoXModel(name, "modern") for name in _MODEL_NAMES})
 
 
 def lookup_model(name: str) -> AwoXModel | None:

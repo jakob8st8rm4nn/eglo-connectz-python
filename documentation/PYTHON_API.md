@@ -16,6 +16,69 @@ Cancellation leaves the cleanup running and reconnection stays blocked until
 cleanup succeeds. The default `await session.disconnect()` can return while
 cleanup of an interrupted connection attempt is still pending.
 
+## Bluetooth transports
+
+For ESPHome, use `ESPHomeProxy.create_transport(mac)`. For local Linux Bluetooth,
+install the `bluez` extra and supply `BleakGattTransport(device)` to the session
+transport factory, where `device` is a Bleak-discovered BLEDevice. A caller that
+supplies a route-aware `client_factory` can also pass `esphome_backend_type`.
+The supplied factory follows the same calling convention as the ESPHome factory.
+It must create a new, unconnected client with the supplied disconnect callback
+on each attempt. A transport returned by `ESPHomeProxy.create_transport()`
+belongs to the proxy context that created it.
+
+`BleakGattTransport` can use local BlueZ and, with the corresponding backend
+type supplied, ESPHome routes. `ESPHomeNoCCCDTransport` only accepts ESPHome
+routes. During deferred Home Assistant selection it skips local candidates
+before a connection slot is reserved. It rejects an incompatible selected
+backend before native Connect without disconnecting that backend.
+
+The local adapter normally uses BlueZ notifications. The workaround for the known
+mislabeled 1911 descriptor requires permission to open a passive Linux Bluetooth
+monitor socket. Standard notifications can work without that permission.
+
+If the lamp already has a local BlueZ BLE connection, the transport raises
+`CommunicationError` before the mesh login and leaves the existing link open.
+Reuse the existing `AwoXMeshSession` when you own it. For a route-aware factory,
+local BlueZ candidates are checked before Home Assistant reserves a connection
+slot. Its route selection can continue with an eligible ESPHome candidate. The transport
+requires either a client with a selected backend or a Home Assistant wrapper
+that exposes its route selection. If the state of the selected BlueZ link
+cannot be verified, connection setup fails. This check does not reserve the
+link against other applications.
+
+If a direct Bluetooth transport is disconnected while its native connect is
+still running, `transport.disconnect()` may return before that attempt settles.
+The transport retains the old attempt and refuses a new connect until cleanup
+succeeds. Use the session's `disconnect(wait_for_cleanup=True)` to wait for
+complete cleanup.
+
+Each built-in BLE transport retains one physical connection owner until its
+cleanup is complete. A failed disconnect or logical connection loss immediately
+invalidates that owner for new GATT operations, even if the BLE backend still
+reports a connected link. Retry cleanup with `disconnect()`; a replacement
+client is not created until that cleanup succeeds. Loss is reported once per
+attempt. Late read and write completions from a superseded owner raise
+`ConnectionLost`; this cannot retract a write that was already sent.
+Direct transport callers must serialize their own outstanding GATT operations
+with teardown. Use `GattChannel` or the session for tracked GATT-worker cleanup.
+The ownership guarantee is per transport, not a reservation across independent
+sessions or applications accessing the same physical device.
+
+An interrupted ESPHome notification registration may still be running on the
+proxy. Close the transport before subscribing again. When using a mesh session,
+`await session.disconnect(wait_for_cleanup=True)` waits for the old link and
+notification callback to be cleaned up before a new connection can reuse them.
+A cleanup timeout leaves the old attempt owned by the transport so cleanup can
+be retried explicitly.
+
+After connecting, `await transport.get_mtu_size()` returns the reported ATT MTU
+or `None` if unavailable. ESPHome uses the value already reported by its client.
+The Linux transport reads the existing value over D-Bus without renegotiating it.
+A direct transport caller must run `discover_services()` before reading the
+BlueZ MTU. Session setup already performs service discovery.
+The application decides which clock commands to send.
+
 ## Individual device addresses
 
 `awox.is_valid_unicast_mesh_id(value)` checks whether a value can identify an
@@ -94,7 +157,9 @@ the received value. Values from 0 to 100 also yield an approximate Mired
 value through the APK's percentage conversion. For `da.c` and `da.d`, an
 unknown configured model name can fall back to an unambiguous lamp code in
 the packet. `da.d` always requires a recognized lamp
-code. The raw status remains available through `mesh.mesh_states` and
+code. A matching read and the cache use the same observation and receive
+timestamp. The result remains tied to that reply if the cache receives a newer
+observation before the waiting caller resumes. The raw status remains available through `mesh.mesh_states` and
 `on_mesh_status`.
 
 Dual-Zone setters accept integer zone numbers 0 and 1.
@@ -103,8 +168,14 @@ For a known Dual Zone model registered with `device_models`,
 `lamp.get_status(zone=0)` and `lamp.get_status(zone=1)` read the two cached
 zone states. `mesh.get_status(mesh_id, zone=...)` provides the same access.
 Omit `zone` or use `lamp.status` to read the main state. Both valid zone
-reports invoke `on_status`, including repeated observations, with
-`LampStatus.zone` set to 0 or 1. `StatusStore.on_change` only fires when
+reports can invoke `on_status`, including repeated observations, with
+`LampStatus.zone` set to 0 or 1. The raw and typed caches are updated before
+`on_mesh_status` runs. A newer observation for the same lamp and zone can
+supersede a pending `on_status` callback. The raw `on_notification` callback
+still receives both notifications once while the original connection stays
+valid, even if a nested callback delivers the newer one first. If a callback
+closes or replaces that connection, remaining callbacks for its old
+notification are skipped. `StatusStore.on_change` only fires when
 its stored lamp state changes. For normal lamps `zone` is `None`. The raw frame preserves the received byte as `zone_raw`.
 For valid reports from known Dual Zone models, raw value 1 maps to zone 0
 and all other values map to zone 1, following the APK's state handling.
@@ -198,7 +269,9 @@ that arrives after tracking ends. Deadlines begin after the completed GATT write
 Overlapping concurrent windows are rejected (wildcard selectors and 0x80/0x82
 status aliases included), and a single incoming message can satisfy at most
 one receipt. A receive handler running after the absolute deadline cannot
-accept a late reply even if an event-loop timer callback was delayed.
+accept a late reply even if an event-loop timer callback was delayed. An
+expired window also releases its selector when a new request checks for
+overlap, even if the expiry callback has yet to run.
 A matched response is a local observation, not a cryptographically
 correlated transaction ID.
 
@@ -316,6 +389,9 @@ wizard timing is demonstrated in Example 26 rather than enforced by the API.
 ## Error and concurrency policy
 
 Only one independent `ESPHomeProxy` context can be active per process.
+Run the standalone proxy in its own process because `habluetooth` also changes process-wide Bleak references.
+In Home Assistant, use its Bluetooth manager. Transport ownership does not coordinate
+independent clients using the same lamp through the same proxy.
 Multiple mesh sessions can use that context. Their GATT locks are separate by default.
 A convenience operation waiting for a session lock raises `ConnectionLost` if
 its original connection closes or is replaced before it can send. A later
