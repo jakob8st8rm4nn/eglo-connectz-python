@@ -21,7 +21,7 @@ Clone this repository and run one of these commands from its root.
 
 The base package supports Python 3.10 and later. The ESPHome dependency check
 runs on Python 3.13, which is the tested setup for the proxy examples.
-The distribution is named `awox-mesh-reconstruction`. Import it as `awox`.
+Install the distribution as `eglo-connectz-python` and import it as `awox`.
 
 ## First connection
 

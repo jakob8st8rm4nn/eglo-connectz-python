@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- Rename the Python distribution to `eglo-connectz-python`. The import remains `awox`.
+
 ## [1.3.0] - 2026-12-05
 
 - Add `BleakGattTransport` for local Linux Bluetooth and ESPHome clients. The Linux path handles the mislabeled notification descriptor and allows Bleak to finish its internal connection recovery.
