@@ -44,6 +44,7 @@ _COLOR_TEMPERATURE_RANGES_KELVIN = MappingProxyType({
     "EBF-RGB-Zm": (2700, 6500),
     "EBF-RGB-Zm-CLP": (2700, 6500),
     "EGLO-ZM-RGB-TW": (2700, 6500),
+    "EGLO-ZM-TW": (2700, 6500),
     "ESMLFzm-w6-TW": (2200, 6500),
     "ESMLzm-TW-GU10": (2700, 6500),
     "EZMB-RGB-TW-CLB": (2700, 6500),

@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- Report a color temperature range of 2700-6500 K for EGLO-ZM-TW lamps.
+
 ## [1.3.0] - 2026-12-05
 
 - Rename the Python distribution to `eglo-connectz-python`. The import remains `awox`.

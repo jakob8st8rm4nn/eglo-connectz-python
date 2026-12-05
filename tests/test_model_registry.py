@@ -47,7 +47,7 @@ class ModelRegistryTests(unittest.TestCase):
             "EZMB-RGB-TW-CLB": (2700, 6500),
             "EZMB-RGB-TW-I2C": (2700, 6500),
             "ESMLFzm-w6-TW": (2200, 6500),
-            "EGLO-ZM-TW": (2200, 6500),
+            "EGLO-ZM-TW": (2700, 6500),
             "EDUAL-RGBTW-TW": (2200, 6500),
             "EGLO-ZM-Dimmable": None,
             "EGLO-ZM-RGB-W": None,
