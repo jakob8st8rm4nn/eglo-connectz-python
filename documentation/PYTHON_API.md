@@ -400,5 +400,6 @@ time-program part also uses the original connection.
 Invalid inputs are rejected before write where possible. Bluetooth/GATT errors
 propagate; a missing protocol response is *not* equivalent to a failed GATT
 write. Cancellation remains cancellation. One GATT link serializes its actual
-writes, but replies may be addressed ambiguously. Persisted settings and
-physical device behavior require explicit readback and hardware tests.
+writes, but replies may be addressed ambiguously. A successful write confirms
+the GATT operation. To check a setting on the device, read it back when the
+corresponding read operation is available.

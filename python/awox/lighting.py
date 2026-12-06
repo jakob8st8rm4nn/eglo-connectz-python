@@ -427,9 +427,8 @@ def dual_zone_temperature(destination: int, zone: int, percent: int) -> Extended
 def native_scene(destination: int, index: int, *, save: bool) -> ExtendedCommand:
     """APK i9.a0/j9.a0: native 05 00, selectors 04=save / 05=recall.
 
-    Verified on EGLO-ZM-RGB-TW index 1 by overwriting red with green
-    and recalling it after changing the lamp to blue. No device ACK.
-    Validates a non-wrapping one-byte index, does not perform BLE I/O.
+    Scene indices range from 0 to 255. The command has no device ACK.
+    This builder validates the index and returns the frame before any BLE I/O.
     """
     if type(index) is not int or not 0 <= index <= 255:
         raise ValueError("native scene index must be an integer from 0 to 255")

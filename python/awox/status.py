@@ -1,8 +1,8 @@
 """AwoX light status parser and per-device RAM store.
 
-Hardware captures confirm the EGLO-ZM-RGB-TW 20-byte layout. This lighting
-view additionally requires an APK-registered lamp model; RCU, PIR and unknown
-models remain available through the raw status decoder, not as LampStatus.
+The parser supports the 20-byte light status layout used by EGLO-ZM-RGB-TW.
+The LampStatus view requires a registered lamp model. RCU, PIR and unknown
+models use the raw status decoder.
 A successful AES decode is NOT cryptographic authentication.
 No BLE, files, credentials or hardware access occurs in this module.
 """

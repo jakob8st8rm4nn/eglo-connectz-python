@@ -348,9 +348,8 @@ class ScheduleSetResponse:
 
     Code 0x99 is the APK's follow-up trigger for start routines 5 and 7.
     Only 0x00 is the documented success callback; other device codes are
-    carried unchanged without invented meanings. ACK byte 4 is called
-    ``action`` in the original APK. In observed hardware ACKs it matches
-    the response opcode, but the APK does not enforce that relationship.
+    preserved unchanged. The decoder exposes ACK byte 4 as ``action``.
+    The action byte can differ from the response opcode.
     """
 
     mesh_id: int
