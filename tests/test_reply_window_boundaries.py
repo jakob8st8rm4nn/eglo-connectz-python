@@ -114,7 +114,7 @@ class ReplyWindowBoundaries(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(.055)
         self.assertIsNone(await receipt.wait())
 
-    async def test_schedule_read_rejects_reply_after_total_deadline(self):
+    async def test_schedule_read_uses_post_write_deadline(self):
         loop = asyncio.get_running_loop()
         real_time = loop.time
         offset = 0.0
@@ -131,7 +131,7 @@ class ReplyWindowBoundaries(unittest.IsolatedAsyncioTestCase):
 
         self.transport.write = slow_write
         with patch.object(loop, "time", side_effect=lambda: real_time() + offset):
-            task = asyncio.create_task(self.mesh.read_nightlight(ID, timeout=1))
+            task = asyncio.create_task(self.mesh.read_timer(ID, timeout=1))
             try:
                 await asyncio.wait_for(write_started.wait(), timeout=0.5)
                 offset = 0.25
@@ -146,15 +146,15 @@ class ReplyWindowBoundaries(unittest.IsolatedAsyncioTestCase):
                 offset = 1.125
                 self.assertLess(loop.time(), receipt._deadline)
                 # Deliver synchronously, before the due asyncio timer can run.
-                self.transport.emit(0x35, bytes.fromhex('341285810000ff0001144d0111'))
-                self.assertIsNone(await task)
+                self.transport.emit(0x35, bytes.fromhex('341282810000ff0001144d0111'))
+                self.assertTrue((await task).success)
             finally:
                 release_write.set()
                 if not task.done():
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
 
-    async def test_schedule_timer_expires_in_gatt_queue_without_write(self):
+    async def test_schedule_timer_queue_wait_does_not_consume_reply_window(self):
         loop = asyncio.get_running_loop()
         real_time = loop.time
         offset = 0.0
@@ -188,11 +188,12 @@ class ReplyWindowBoundaries(unittest.IsolatedAsyncioTestCase):
                 tasks.append(asyncio.create_task(lamp.set_timer(timer, timeout=1)))
                 await asyncio.wait_for(timer_queued.wait(), 1)
                 offset = 2.0
+                self.transport.reply = (0x33, bytes.fromhex("3412003302"))
                 release_write.set()
-                result = await tasks[1]
+                result = (await tasks[1]).response
                 await tasks[0]
-            self.assertIsNone(result.start_response)
-            self.assertEqual(sum(c == COMMAND_UUID for c, _, _ in self.transport.writes), 1)
+            self.assertTrue(result.complete)
+            self.assertEqual(sum(c == COMMAND_UUID for c, _, _ in self.transport.writes), 2)
             self.assertTrue(self.mesh.connected)
         finally:
             release_write.set()
@@ -232,16 +233,17 @@ class ReplyWindowBoundaries(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(uuid == COMMAND_UUID for uuid, _, _ in self.transport.writes), 1)
         self.assertFalse(any(uuid == COMMAND_UUID for uuid, _, _ in replacement.writes))
 
-    async def test_schedule_end_flag_stays_false_when_end_expires_before_write(self):
+    async def test_schedule_end_has_own_window_after_first_part(self):
         loop = asyncio.get_running_loop()
         real_time = loop.time
         offset = 0.0
         build = schedule.schedule_set
 
-        def expire_end(destination, part):
+        def delay_end(destination, part):
             nonlocal offset
             if part.routine_id == 6:
                 offset = 2.0
+                self.transport.reply = (0x33, bytes.fromhex("3412000006"))
             return build(destination, part)
 
         self.transport.reply = (0x33, bytes.fromhex('3412990005'))
@@ -250,18 +252,72 @@ class ReplyWindowBoundaries(unittest.IsolatedAsyncioTestCase):
         end = ScheduleWritePart.clock(6, 23, 0, light, enabled=True)
         with (
             patch.object(loop, 'time', side_effect=lambda: real_time() + offset),
-            patch.object(schedule, 'schedule_set', side_effect=expire_end),
+            patch.object(schedule, 'schedule_set', side_effect=delay_end),
         ):
-            result = await self.mesh.lamp(ID).set_nightlight(start, end, timeout=1)
+            result = (await self.mesh.lamp(ID).set_nightlight(start, end, timeout=1)).response
 
         self.assertTrue(result.start_response.requires_followup)
-        self.assertFalse(result.end_sent)
-        self.assertIsNone(result.end_response)
+        self.assertTrue(result.end_sent)
+        self.assertTrue(result.complete)
         commands = [
             open_frame(self.transport.key, packet).data
             for char, packet, _ in self.transport.writes if char == COMMAND_UUID
         ]
-        self.assertEqual([(cmd[0], cmd[3] & 0x7F) for cmd in commands], [(0x33, 5)])
+        self.assertEqual([(cmd[0], cmd[3] & 0x7F) for cmd in commands], [(0x33, 5), (0x33, 6)])
+
+    async def test_paired_reads_and_writes_get_full_reply_window_per_part(self):
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        offset = 0.0
+        light = routine_white_settings(20, 50, power_on=True)
+        start = ScheduleWritePart.clock(5, 21, 0, light, enabled=True)
+        end = ScheduleWritePart.clock(6, 23, 0, light, enabled=True)
+
+        async def written(routine):
+            while True:
+                for receipt in self.mesh._receipts:
+                    if receipt._routine == routine and receipt._deadline is not None:
+                        return receipt
+                await asyncio.sleep(0)
+
+        with patch.object(loop, 'time', side_effect=lambda: real_time() + offset):
+            for write in (False, True):
+                with self.subTest(write=write):
+                    if write:
+                        operation = self.mesh.set_nightlight(ID, start, end, timeout=1)
+                    else:
+                        operation = self.mesh.read_nightlight(ID, timeout=1)
+                    task = asyncio.create_task(operation)
+                    try:
+                        for routine in (5, 6):
+                            receipt = await asyncio.wait_for(written(routine), 3)
+                            self.assertEqual(receipt._timeout, 1)
+                            offset += .75
+                            self.assertLess(loop.time(), receipt._deadline)
+                            if write:
+                                self.transport.emit(0x33, bytes((0x34, 0x12, 0x99 if routine == 5 else 0, 0, routine)))
+                            else:
+                                payload = bytearray.fromhex('341285810000ff0001144d0111')
+                                payload[2] = 0x80 | routine
+                                self.transport.emit(0x35, bytes(payload))
+                        self.assertTrue((await asyncio.wait_for(task, 3)).success)
+                    finally:
+                        if not task.done():
+                            task.cancel()
+                            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_paired_write_missing_final_ack_keeps_end_sent(self):
+        light = routine_white_settings(20, 50, power_on=True)
+        start = ScheduleWritePart.clock(5, 21, 0, light, enabled=True)
+        end = ScheduleWritePart.clock(6, 23, 0, light, enabled=True)
+        self.transport.reply = (0x33, bytes.fromhex('3412990005'))
+        result = (await self.mesh.set_nightlight(ID, start, end, timeout=.02)).response
+        self.assertTrue(result.start_response.requires_followup)
+        self.assertTrue(result.end_sent)
+        self.assertIsNone(result.end_response)
+        self.assertFalse(result.complete)
+        self.assertEqual(sum(c == COMMAND_UUID for c, _, _ in self.transport.writes), 2)
+        self.assertFalse(self.mesh._receipts)
 
     async def test_target_wildcard_overlaps_specific_target(self):
         first = await self.mesh.send_and_track_reply(
@@ -348,7 +404,7 @@ class ReplyWindowBoundaries(unittest.IsolatedAsyncioTestCase):
 
             transport.reply = (0x82, lamp)
             with patch.object(transport, 'emit', emit_both):
-                result = await mesh.read_status(ID, timeout=.2)
+                result = (await mesh.read_status(ID, timeout=.2)).response
             self.assertIsNotNone(result)
             self.assertEqual(result.raw_response, b'\x82' + lamp)
             self.assertEqual(mesh.get_status(ID).raw_response, result.raw_response)
@@ -366,7 +422,7 @@ class ReplyWindowBoundaries(unittest.IsolatedAsyncioTestCase):
 
         self.transport.reply = (0x82, lamp)
         with patch.object(self.transport, 'emit', emit_both):
-            status = await self.mesh.read_status(ID)
+            status = (await self.mesh.read_status(ID)).response
         self.assertIsNotNone(status)
         self.assertEqual(status.raw_response, b'\x82' + lamp)
 

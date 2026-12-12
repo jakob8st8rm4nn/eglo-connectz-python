@@ -92,12 +92,12 @@ class LightBuilderTests(unittest.TestCase):
 class ScheduleBuilderTests(unittest.TestCase):
     def test_timer_exact_apk_vector_and_packet(self):
         light = routine_white_settings(50, 50, power_on=True, candle_enabled=True)
-        part = ScheduleWritePart.timer(780, light, enabled=True, fade_minutes=5)
+        part = ScheduleWritePart.timer(780, light, enabled=True, transition_minutes=5)
         self.assertEqual(part.settings, bytes.fromhex('82 30 0c 00 05 11 32 30 01 00'))
         self.assertEqual(ExtendedCommandBuilder(0x1234).schedule_set(part).plaintext[3:],
                          bytes.fromhex('33 34 12 82 30 0c 00 05 11 32 30 01 00'))
         read = parse_schedule_read(b'\x35\x34\x12' + part.settings)
-        self.assertEqual((read.minutes, read.time_mode, read.fade_minutes), (780, 0, 5))
+        self.assertEqual((read.minutes, read.time_mode, read.transition_minutes), (780, 0, 5))
         self.assertEqual(ScheduleWritePart.from_read(read), part)
 
     def test_every_timer_duration_encodes_without_affecting_other_fields(self):
@@ -110,7 +110,7 @@ class ScheduleBuilderTests(unittest.TestCase):
         for rid in (3, 5, 6, 7, 8):
             with self.subTest(routine=rid):
                 part = ScheduleWritePart.clock(rid, 23, 59, b'\x03\x46\x55\xfe',
-                        enabled=True, weekdays_mask=0x3E, repeat=True, fade_minutes=63)
+                        enabled=True, weekdays_mask=0x3E, repeat=True, transition_minutes=63)
                 expected = bytes((rid | 128, 237, 23, 190, 63, 3, 70, 85, 254, 0))
                 self.assertEqual(part.settings, expected)
                 self.assertEqual(ExtendedCommandBuilder(0x1234).schedule_set(part).plaintext[3:],
@@ -134,16 +134,16 @@ class ScheduleBuilderTests(unittest.TestCase):
         for high, fade in itertools.product((0, 64, 128, 192), range(64)):
             source = ScheduleWritePart(bytes((0x87, 0xFE, 0xF7, 0xFF, high | 12,
                                                0xE9, 80, 0xB9, 0, 0xA3)))
-            new = source.with_fade_minutes(fade)
+            new = source.with_changes(transition_minutes=fade)
             self.assertEqual(new.settings[4], high | fade)
             self.assertEqual(new.settings[:4] + new.settings[5:],
                              source.settings[:4] + source.settings[5:])
             self.assertEqual(source.settings[4], high | 12)
-        changed = source.with_light_fields(b'\x04\xff\xff\xff')
+        changed = source.with_changes(light_fields=b'\x04\xff\xff\xff')
         self.assertEqual(changed.settings, source.settings[:5] + b'\x04\xff\xff\xff' + b'\xa3')
 
     def test_schedule_constructor_and_edit_guards(self):
-        for rid in (0, 1, 2, 4, 9, 255, True, 3.0, None, '3'):
+        for rid in (0, 1, 2, 9, 255, True, 3.0, None, '3'):
             with self.subTest(routine=rid), self.assertRaises(ValueError):
                 ScheduleWritePart.clock(rid, 0, 0, bytes(4), enabled=True)
         for hour, minute in ((-1, 0), (24, 0), (True, 0), (0, -1), (0, 60), (0, True)):
@@ -153,8 +153,8 @@ class ScheduleBuilderTests(unittest.TestCase):
             with self.subTest(minutes=minutes), self.assertRaises(ValueError):
                 ScheduleWritePart.timer(minutes, bytes(4), enabled=True)
         for fade in (-1, 64, True, 1.5, None):
-            for build in (lambda: ScheduleWritePart.timer(1, bytes(4), enabled=False, fade_minutes=fade),
-                          lambda: ScheduleWritePart.clock(3, 0, 0, bytes(4), enabled=False, fade_minutes=fade)):
+            for build in (lambda: ScheduleWritePart.timer(1, bytes(4), enabled=False, transition_minutes=fade),
+                          lambda: ScheduleWritePart.clock(3, 0, 0, bytes(4), enabled=False, transition_minutes=fade)):
                 with self.subTest(fade=fade), self.assertRaises(ValueError):
                     build()
 
@@ -164,7 +164,7 @@ class PresenceBuilderTests(unittest.TestCase):
         part = PresenceWritePart.create(routine_color_settings(70, 0, 255, 0, power_on=True),
                   enabled=True, weekdays_mask=0x3E, repeat=True, random_enabled=True)
         for slot in (0, 7, 8, 18, 47):
-            part = part.with_half_hour_slot(slot, True)
+            part = part.with_changes(slot_changes={slot: True})
         expected = bytes.fromhex('81 be 03 46 55 fe 81 01 04 00 00 80 01 00')
         self.assertEqual(part.settings, expected)
         self.assertEqual(ExtendedCommandBuilder(0x1234).presence_set(part).plaintext[3:],
@@ -177,28 +177,28 @@ class PresenceBuilderTests(unittest.TestCase):
         part = PresenceWritePart.create(bytes(4), enabled=False)
         self.assertEqual(part.settings, b'\x01' + bytes(13))
         for index in range(48):
-            part = part.with_half_hour_slot(index, True)
+            part = part.with_changes(slot_changes={index: True})
         self.assertEqual(part.settings[6:12], b'\xff' * 6)
         self.assertEqual(part.settings[:6] + part.settings[12:], b'\x01' + bytes(7))
         for index in range(48):
-            part = part.with_half_hour_slot(index, False)
+            part = part.with_changes(slot_changes={index: False})
         self.assertEqual(part.settings, b'\x01' + bytes(13))
 
     def test_all_presence_weekdays_and_random_bit_preservation(self):
         source = PresenceWritePart(bytes.fromhex('81 ff e9 50 b9 00 00 00 0f 0f c0 3f 84 a3'))
         for mask, repeat in itertools.product(range(128), (False, True)):
-            changed = source.with_weekdays(mask, repeat)
+            changed = source.with_changes(weekdays_mask=mask, repeat=repeat)
             self.assertEqual(changed.settings[1], mask | (128 if repeat else 0))
             self.assertEqual(changed.settings[:1] + changed.settings[2:],
                              source.settings[:1] + source.settings[2:])
         for raw in range(256):
             stored = PresenceWritePart(source.settings[:12] + bytes((raw, 0xA3)))
             for enabled in (False, True):
-                changed = stored.with_random_enabled(enabled)
+                changed = stored.with_changes(random_enabled=enabled)
                 self.assertEqual(changed.settings[12], (raw & 254) | int(enabled))
                 self.assertEqual(changed.settings[:12] + changed.settings[13:],
                                  stored.settings[:12] + stored.settings[13:])
-        changed = source.with_light_fields(b'\x04\xff\xff\xff')
+        changed = source.with_changes(light_fields=b'\x04\xff\xff\xff')
         self.assertEqual(changed.settings, source.settings[:2] + b'\x04\xff\xff\xff' + source.settings[6:])
 
     def test_presence_day_and_random_guards(self):

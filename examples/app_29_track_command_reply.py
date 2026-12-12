@@ -35,19 +35,19 @@ async def main():
         ) as mesh:
             lamp = mesh.lamp(MESH_ID)
             original = await lamp.read_mesh_groups(timeout=15)
-            if original is None:
+            if not original.success or original.response is None:
                 print("No group-list response; nothing was written.")
                 return
-            print("Groups before write:", original.group_addresses)
+            print("Groups before write:", original.response.group_addresses)
 
             # The builder creates a frame; send_and_track_reply sends it once.
-            frame = set_mesh_groups(MESH_ID, original.group_addresses)
+            frame = set_mesh_groups(MESH_ID, original.response.group_addresses)
             receipt = await mesh.send_and_track_reply(
-                frame, 0x0C, target=MESH_ID, timeout=5.0,
+                frame, 0x0C, target=MESH_ID, timeout=15.0,
             )
             reply = await receipt.wait()
             if reply is None:
-                print("No 0x0C reply within five seconds; write outcome unknown.")
+                print("No 0x0C reply within 15 seconds; write outcome unknown.")
                 return
 
             raw = bytes((reply.opcode,)) + reply.payload
@@ -56,7 +56,7 @@ async def main():
             # Readback shows observed membership; the reply alone does not.
             readback = await lamp.read_mesh_groups(timeout=15)
             print("Groups after write:",
-                  readback.group_addresses if readback is not None else "no response")
+                  readback.response.group_addresses if readback.success and readback.response is not None else "no response")
 
 
 if __name__ == "__main__":

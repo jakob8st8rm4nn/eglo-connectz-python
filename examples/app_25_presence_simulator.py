@@ -34,10 +34,10 @@ async def main():
             lamp = mesh.lamp(MESH_ID)
             current = await lamp.read_presence_simulator(timeout=15)
             print("Current presence simulation:", current)
-            if current is None or not current.valid:
+            if not current.success or current.response is None:
                 print("No valid presence response; nothing was written.")
                 return
-            print("Stored presence light settings:", current.light_settings)
+            print("Stored presence light settings:", current.response.light_settings)
 
             await asyncio.sleep(2)
 
@@ -48,7 +48,7 @@ async def main():
             settings = PresenceWritePart.create(
                 light, enabled=True, weekdays_mask=0b0111110,
                 repeat=True, random_enabled=False,
-            ).with_half_hour_slot(18, True)
+            ).with_changes(slot_changes={18: True})
             # Use enabled=False instead to store a disabled simulation.
             response = await lamp.set_presence_simulator(settings, timeout=15)
             print("Set presence simulation response:", response)
@@ -56,7 +56,7 @@ async def main():
             readback = await lamp.read_presence_simulator(timeout=15)
             print("Presence after writing:", readback)
             print("Stored presence light settings:",
-                  readback.light_settings if readback is not None and readback.valid else None)
+                  readback.response.light_settings if readback.success and readback.response is not None else None)
 
 
 if __name__ == "__main__":

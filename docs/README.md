@@ -8,6 +8,7 @@ pages explain results, response handling and transport boundaries.
 - [Command reference](COMMAND_REFERENCE.md): public methods, signatures and brief behavior.
 - [Python API](PYTHON_API.md): session lifecycle, replies, schedules and provisioning.
 - [Model-specific protocol features](DEVICE_FEATURES.md): device-specific functions and field restrictions.
+- [Scheduled routines](ROUTINE_BEHAVIOR.md): timer, programs, nightlight, dawn and presence.
 - [Provisioning and removal](PROVISIONING.md): factory login and direct-device setup.
 - [Advertisement API](ADVERTISEMENT_API.md): scan records, fields and callbacks.
 - [Architecture](ARCHITECTURE.md): module responsibilities and transport ownership.

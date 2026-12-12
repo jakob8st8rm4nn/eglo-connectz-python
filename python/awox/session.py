@@ -16,7 +16,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Mapping, TypeVar
 
-from ._validation import _valid_timeout, _valid_mesh_destination
+from .result import Result
+from ._validation import DEFAULT_REPLY_TIMEOUT, _valid_timeout, _valid_mesh_destination
 from .authentication import Credentials
 from .connection import MeshConnection
 from .frames import ExtendedCommand, ExtendedNotification, control
@@ -34,10 +35,6 @@ from .targets import Lamp, MeshTarget
 _LOG = logging.getLogger(__name__)
 
 _ReplyT = TypeVar("_ReplyT")
-
-
-class _ScheduleDeadlineExpired(Exception):
-    """A queued schedule operation expired before its GATT write started."""
 
 
 @dataclass
@@ -451,14 +448,14 @@ class AwoXMeshSession:
 
     async def send_and_track_reply(
         self, frame: ExtendedCommand, opcode: int, *, target: int | None = None,
-        routine: int | None = None, timeout: float = 15.0,
+        routine: int | None = None, timeout: float = DEFAULT_REPLY_TIMEOUT,
         factory: bool = False,
         _accept: Callable[[ExtendedNotification], bool] | None = None,
-        _deadline: float | None = None,
         _lamp_status: bool = False,
     ) -> Receipt:
         """Send once and retain a bounded response window without awaiting it.
 
+        The timeout starts after the GATT write; capture is armed before it.
         target is the response address, not necessarily a command destination.
         factory=True only permits the proven ID0/FFFF group-write ACK case.
         Do not overlap indistinguishable requests: local receipts are not wire IDs.
@@ -491,8 +488,6 @@ class AwoXMeshSession:
         def arm():
             if self._connection is not connection:
                 raise ConnectionLost("response window belongs to a replaced connection")
-            if _deadline is not None and asyncio.get_running_loop().time() >= _deadline:
-                raise _ScheduleDeadlineExpired
             now = asyncio.get_running_loop().time()
             for pending in tuple(self._receipts):
                 if pending._deadline is not None and now >= pending._deadline:
@@ -524,27 +519,20 @@ class AwoXMeshSession:
     async def _read(
         self, frame: ExtendedCommand, opcode: int,
         decoder: Callable[[bytes], _ReplyT], *, target: int | None = None,
-        routine: int | None = None, timeout: float = 15.0,
-        _deadline: float | None = None,
+        routine: int | None = None, timeout: float = DEFAULT_REPLY_TIMEOUT,
         _on_written: Callable[[], None] | None = None,
         _owner: MeshConnection | None = None,
     ) -> _ReplyT | None:
         """Validate before consuming a reply, serialize only convenience calls.
 
-        A global deadline (schedule operations) includes the GATT write itself;
-        an answer captured during a slow write counts only if it arrived in time.
+        Each reply window starts after its GATT write completes.
         Raw send_and_track_reply() intentionally keeps its collision policy.
         """
-        if _deadline is None and not _valid_timeout(timeout):
+        if not _valid_timeout(timeout):
             raise ValueError("timeout must be positive and finite")
         owner = self._current() if _owner is None else _owner
         async with self._reply_lock(opcode, target, routine):
             self._require_same_connection(owner)
-            loop = asyncio.get_running_loop()
-            if _deadline is not None:
-                timeout = _deadline - loop.time()
-                if timeout <= 0:
-                    return None
             decoded: list[_ReplyT] = []
 
             def accept(notification: ExtendedNotification) -> bool:
@@ -552,39 +540,13 @@ class AwoXMeshSession:
                 decoded[:] = [value]
                 return True
 
-            try:
-                receipt = await self.send_and_track_reply(
-                    frame, opcode, target=target, routine=routine,
-                    timeout=timeout, _accept=accept, _deadline=_deadline,
-                )
-            except _ScheduleDeadlineExpired:
-                return None
+            receipt = await self.send_and_track_reply(
+                frame, opcode, target=target, routine=routine,
+                timeout=timeout, _accept=accept,
+            )
             if _on_written is not None:
                 _on_written()
-            if _deadline is not None:
-                remaining = _deadline - loop.time()
-                if remaining <= 0:
-                    # A synchronous notification may arrive inside the GATT
-                    # write. Preserve it only when it preceded the deadline.
-                    timely = (
-                        receipt._received_at is not None
-                        and receipt._received_at < _deadline
-                        and receipt._future.done()
-                        and not receipt._future.cancelled()
-                    )
-                    try:
-                        if timely:
-                            receipt._future.result()  # propagate disconnect
-                            return decoded[0]
-                        return None
-                    finally:
-                        receipt._expire()
-                notification = await receipt.wait(timeout=remaining)
-                # The wait timer may run after the receive handler.
-                if receipt._received_at is not None and receipt._received_at >= _deadline:
-                    return None
-            else:
-                notification = await receipt.wait()
+            notification = await receipt.wait()
             return decoded[0] if notification is not None else None
 
     async def request_status(self, destination: int) -> None:
@@ -597,11 +559,11 @@ class AwoXMeshSession:
         """
         await self.send(status_query(destination))
 
-    async def read_status(self, mesh_id: int, *, timeout: float = 15.0) -> LampStatus | None:
+    async def read_status(self, mesh_id: int, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[LampStatus]:
         """Send one addressed 0x0A request and wait for a new status observation.
 
         Return the first matching LampStatus for the registered device's main
-        state, or None on reply timeout. The read and the cache share the same
+        state, in Result; response is None on reply timeout. The read and the cache share the same
         decoded observation and receive timestamp. A later cache update does
         not replace the result. The passive cache age filter does not apply.
         Status notifications have no transaction ID. No retries or background queries.
@@ -617,7 +579,8 @@ class AwoXMeshSession:
                 status_query(mesh_id), 0x80, target=mesh_id, timeout=timeout,
                 _lamp_status=True,
             )
-            return receipt._observed_status if await receipt.wait() is not None else None
+            response = receipt._observed_status if await receipt.wait() is not None else None
+            return Result._from_response(response)
 
     async def _write_control_destination(self, destination, command_le, payload):
         """Send a single control command to the explicitly supplied destination."""
@@ -625,62 +588,66 @@ class AwoXMeshSession:
             raise ValueError("destination must be a nonzero 16-bit address")
         await self.send(control(destination, command_le, payload))
 
-    async def read_mesh_groups(self, destination: int, *, timeout: float = 15.0) -> groups.MeshGroupMembership | None:
+    async def read_mesh_groups(self, destination: int, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[groups.MeshGroupMembership]:
         """Read the full current membership list, never replay across reconnects."""
-        return await self._read(
+        response = await self._read(
             groups.get_mesh_groups(destination),
             0x08,
             groups.parse_mesh_groups_get,
             target=destination,
             timeout=timeout,
         )
+        return Result._from_response(response)
 
     async def write_mesh_groups(self, destination: int, addresses: list[int] | tuple[int, ...]) -> None:
         """Replace group list once, without an acknowledgement wait."""
         await self.send(groups.set_mesh_groups(destination, addresses))
 
     async def set_mesh_groups(
-        self, destination: int, addresses: list[int] | tuple[int, ...], *, timeout: float = 5.0
-    ) -> groups.MeshGroupSetResponse | None:
+        self, destination: int, addresses: list[int] | tuple[int, ...], *, timeout: float = DEFAULT_REPLY_TIMEOUT
+    ) -> Result[groups.MeshGroupSetResponse]:
         """Replace memberships and return the addressed 0x0C ACK, if observed."""
-        return await self._read(
+        response = await self._read(
             groups.set_mesh_groups(destination, addresses),
             0x0C,
             groups.parse_mesh_groups_set_result,
             target=destination,
             timeout=timeout,
         )
+        return Result._from_response(response, lambda value: value.success)
 
-    async def read_power_cut_mode(self, destination: int, *, timeout: float = 15.0) -> power_cut.PowerCutConfiguration | None:
+    async def read_power_cut_mode(self, destination: int, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[power_cut.PowerCutConfiguration]:
         """Read a stored configuration on this *current* mesh connection.
 
-        Never replay across reconnects. No response means None. The 0x43
+        Never replay across reconnects. Missing replies have success=False and response=None. The 0x43
         address field is checked, but is not authenticated device provenance.
         """
-        return await self._read(
+        response = await self._read(
             power_cut.power_cut_get_mode(destination),
             0x43,
             power_cut.parse_power_cut_get_mode,
             target=destination,
             timeout=timeout,
         )
+        return Result._from_response(response)
 
     async def write_power_cut_mode(self, destination: int, mode: str, scene: bytes | None = None) -> None:
         """Write one 0x42 mode without an ACK wait."""
         await self.send(power_cut.power_cut_set_mode(destination, mode, scene))
 
     async def set_power_cut_mode(
-        self, destination: int, mode: str, scene: bytes | None = None, *, timeout: float = 5.0
-    ) -> power_cut.PowerCutSetResponse | None:
+        self, destination: int, mode: str, scene: bytes | None = None, *, timeout: float = DEFAULT_REPLY_TIMEOUT
+    ) -> Result[power_cut.PowerCutSetResponse]:
         """Write 0x42 and return the decoded matching ACK, if observed."""
-        return await self._read(
+        response = await self._read(
             power_cut.power_cut_set_mode(destination, mode, scene),
             0x42, power_cut.parse_power_cut_set, target=destination, timeout=timeout,
         )
+        return Result._from_response(response, lambda value: value.success)
 
-    async def read_schedule_part(self, destination: int, routine_id: int, *, timeout: float = 15.0) -> schedule.SchedulePart | None:
+    async def read_schedule_part(self, destination: int, routine_id: int, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[schedule.SchedulePart]:
         """Request one specified 0x35 routine and decode its response, if received."""
-        return await self._read(
+        response = await self._read(
             schedule.schedule_get(destination, routine_id),
             0x35,
             schedule.parse_schedule_read,
@@ -688,6 +655,7 @@ class AwoXMeshSession:
             routine=routine_id,
             timeout=timeout,
         )
+        return Result._from_response(response, lambda value: value.valid)
 
     async def set_schedule_part(self, destination: int, part: schedule.ScheduleWritePart) -> None:
         """One raw 0x33 schedule write; the caller owns any follow-up."""
@@ -698,50 +666,45 @@ class AwoXMeshSession:
         return self._schedule_locks.setdefault(destination, asyncio.Lock())
 
     async def _read_schedule(
-        self, destination: int, property_name: str, *, timeout: float = 15.0
-    ) -> schedule.ScheduleRead | None:
+        self, destination: int, property_name: str, *, slot: int = 1, timeout: float = DEFAULT_REPLY_TIMEOUT
+    ) -> Result[schedule.ScheduleRead]:
         """Return a timer/program read or the APK's conditional 5/6, 7/8 pair.
 
-        Paired reads share one total timeout; an error in the first part does
-        not trigger the second request. No device state is changed.
+        Each part has its own reply timeout after its GATT write. An error in
+        the first part does not trigger the second request. No device state is changed.
         """
         if property_name not in schedule.SCHEDULE_SINGLE_READS and property_name not in schedule.SCHEDULE_PAIRS:
             raise ValueError("unknown schedule property")
         if not _valid_timeout(timeout):
             raise ValueError("timeout must be positive and finite")
+        pair = schedule.SCHEDULE_PAIRS.get(property_name)
+        start_routine = pair[0] if pair is not None else schedule._single_routine(property_name, slot)
         owner = self._current()
         async with self._schedule_lock(destination):
             self._require_same_connection(owner)
-            deadline = asyncio.get_running_loop().time() + timeout
 
             async def one(routine_id):
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    return None
                 return await self._read(
                     schedule.schedule_get(destination, routine_id),
                     0x35, schedule.parse_schedule_read,
                     target=destination, routine=routine_id,
-                    timeout=remaining, _deadline=deadline, _owner=owner,
+                    timeout=timeout, _owner=owner,
                 )
 
-            if property_name in schedule.SCHEDULE_SINGLE_READS:
-                part = await one(schedule.SCHEDULE_SINGLE_READS[property_name])
-                return (schedule.ScheduleRead(destination, property_name, part, None)
-                        if part is not None else None)
-            start_id, end_id = schedule.SCHEDULE_PAIRS[property_name]
-            first = await one(start_id)
+            first = await one(start_routine)
             if first is None:
-                return None
-            end = await one(end_id) if first.valid else None
-            return schedule.ScheduleRead(destination, property_name, first, end)
+                return Result(False, None)
+            end = await one(pair[1]) if pair is not None and first.valid else None
+            response = schedule.ScheduleRead(destination, property_name, first, end, slot=slot)
+            return Result(response.complete, response)
 
     async def _set_schedule(
         self, destination: int, property_name: str, start,
-        end=None, *, timeout: float = 15.0,
-    ) -> schedule.ScheduleWriteResult:
+        end=None, *, slot: int = 1, timeout: float = DEFAULT_REPLY_TIMEOUT,
+    ) -> Result[schedule.ScheduleWriteResult]:
         """Schedule write result: ACK 0x33; paired writes only on 0x99.
 
+        Each part has its own reply timeout after its GATT write.
         Outgoing 5/7 and 6/8 parts use APK 0x10/0x11 markers. Neither
         GATT success nor a positive ACK proves that persistent settings work.
         """
@@ -759,22 +722,18 @@ class AwoXMeshSession:
                 raise ValueError("start/end routine IDs do not match property")
             start = schedule.ScheduleWritePart(start.settings[:9] + b"\x10")
             end = schedule.ScheduleWritePart(end.settings[:9] + b"\x11")
-        elif start.routine_id != schedule.SCHEDULE_SINGLE_READS[property_name] or end is not None:
+        elif start.routine_id != schedule._single_routine(property_name, slot) or end is not None:
             raise ValueError("single schedule requires its routine and no end")
         owner = self._current()
         async with self._schedule_lock(destination):
             self._require_same_connection(owner)
-            deadline = asyncio.get_running_loop().time() + timeout
 
             async def one(part, *, on_written=None):
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    return None
                 return await self._read(
                     schedule.schedule_set(destination, part), 0x33,
                     schedule.parse_schedule_set, target=destination,
-                    routine=part.routine_id, timeout=remaining,
-                    _deadline=deadline, _on_written=on_written, _owner=owner,
+                    routine=part.routine_id, timeout=timeout,
+                    _on_written=on_written, _owner=owner,
                 )
 
             first = await one(start)
@@ -785,39 +744,49 @@ class AwoXMeshSession:
                 nonlocal end_sent
                 end_sent = True
 
-            if (paired and first is not None and first.requires_followup
-                    and asyncio.get_running_loop().time() < deadline):
+            if paired and first is not None and first.requires_followup:
                 second = await one(end, on_written=mark_end_sent)
-            return schedule.ScheduleWriteResult(
-                destination, property_name, first, second, end_sent
+            response = schedule.ScheduleWriteResult(
+                destination, property_name, first, second, end_sent, slot=slot
             )
+            return Result(response.complete, response)
 
-    async def read_timer(self, destination: int, *, timeout: float = 15.0) -> schedule.ScheduleRead | None:
+    async def read_timer(self, destination: int, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[schedule.ScheduleRead]:
         """Read-only APK countdown timer (0x35, routine 2), once.
 
-        Returns a single-part ScheduleRead, or None if no matching
-        notification arrives. No schedule writes, retries or clock sync.
+        Result.response contains the single-part ScheduleRead, or None on timeout. No schedule writes, retries or clock sync.
         """
         return await self._read_schedule(destination, "timer", timeout=timeout)
 
-    async def read_program(self, destination: int, *, timeout: float = 15.0) -> schedule.ScheduleRead | None:
-        """Read-only APK time program (0x35, routine 3), once.
+    async def read_program(self, destination: int, *, slot: int = 1, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[schedule.ScheduleRead]:
+        """Read one program slot (0x35, routine 3 or 4).
 
-        Returns one ScheduleRead, or None if no matched reply. A valid
+        Result.response contains one ScheduleRead, or None on timeout. A valid
         reply does not prove that every stored program slot was read.
         This does not create, activate, edit or synchronise a program.
         """
-        return await self._read_schedule(destination, "program", timeout=timeout)
+        return await self._read_schedule(destination, "program", slot=slot, timeout=timeout)
 
-    async def read_nightlight(self, destination: int, *, timeout: float = 15.0) -> schedule.ScheduleRead | None:
+    async def read_nightlight(self, destination: int, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[schedule.ScheduleRead]:
         """Read-only APK 0x35 routines 5 and (if valid first reply) 6."""
         return await self._read_schedule(destination, "nightlight", timeout=timeout)
 
-    async def read_dawn_simulator(self, destination: int, *, timeout: float = 15.0) -> schedule.ScheduleRead | None:
+    async def read_dawn_simulator(self, destination: int, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[schedule.ScheduleRead]:
         """Read-only APK 0x35 routines 7 and (if valid first reply) 8."""
         return await self._read_schedule(destination, "dawn_simulator", timeout=timeout)
 
-    async def set_timer(self, destination: int, settings: schedule.ScheduleWritePart, *, timeout: float = 15.0) -> schedule.ScheduleWriteResult:
+    async def _write_single_schedule(self, destination: int, settings: schedule.ScheduleWritePart, routine_id: int) -> None:
+        if type(settings) is not schedule.ScheduleWritePart:
+            raise TypeError("settings must be ScheduleWritePart")
+        if settings.routine_id != routine_id:
+            raise ValueError(f"settings must use routine {routine_id}")
+        await self.set_schedule_part(destination, settings)
+
+    async def write_timer(self, destination: int, settings: schedule.ScheduleWritePart) -> None:
+        """Write timer routine 2 without waiting for a device ACK."""
+        await self._write_single_schedule(destination, settings, schedule.SCHEDULE_SINGLE_READS["timer"])
+
+    async def set_timer(self, destination: int, settings: schedule.ScheduleWritePart, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[schedule.ScheduleWriteResult]:
         """Write exactly one APK 0x33 timer routine 2; possible persistent change.
 
         settings is a ScheduleWritePart (typically from a valid read).
@@ -826,17 +795,21 @@ class AwoXMeshSession:
         """
         return await self._set_schedule(destination, "timer", settings, timeout=timeout)
 
-    async def set_program(self, destination: int, settings: schedule.ScheduleWritePart, *, timeout: float = 15.0) -> schedule.ScheduleWriteResult:
-        """Write exactly one APK 0x33 program routine 3, no hidden automation.
+    async def write_program(self, destination: int, settings: schedule.ScheduleWritePart, *, slot: int = 1) -> None:
+        """Write one program slot without waiting for a device ACK."""
+        await self._write_single_schedule(destination, settings, schedule._program_routine(slot))
+
+    async def set_program(self, destination: int, settings: schedule.ScheduleWritePart, *, slot: int = 1, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[schedule.ScheduleWriteResult]:
+        """Write one program slot (0x33, routine 3 or 4) and await its ACK.
 
         settings must be a ScheduleWritePart (for example from a
         valid read_program result). A positive 0x00 ACK is not proof of
         persistence or execution. No retry, backup, readback, time sync,
         or automatic rollback is performed by the library.
         """
-        return await self._set_schedule(destination, "program", settings, timeout=timeout)
+        return await self._set_schedule(destination, "program", settings, slot=slot, timeout=timeout)
 
-    async def set_nightlight(self, destination: int, start: schedule.ScheduleWritePart, end: schedule.ScheduleWritePart, *, timeout: float = 15.0) -> schedule.ScheduleWriteResult:
+    async def set_nightlight(self, destination: int, start: schedule.ScheduleWritePart, end: schedule.ScheduleWritePart, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[schedule.ScheduleWriteResult]:
         """Write APK routines 5/6; ONLY continue on the device's 0x99 reply.
 
         This is a persistent device change. No automatic backup/readback,
@@ -844,17 +817,17 @@ class AwoXMeshSession:
         """
         return await self._set_schedule(destination, "nightlight", start, end, timeout=timeout)
 
-    async def set_dawn_simulator(self, destination: int, start: schedule.ScheduleWritePart, end: schedule.ScheduleWritePart, *, timeout: float = 15.0) -> schedule.ScheduleWriteResult:
+    async def set_dawn_simulator(self, destination: int, start: schedule.ScheduleWritePart, end: schedule.ScheduleWritePart, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[schedule.ScheduleWriteResult]:
         """Write APK routines 7/8; MAY change persistent lamp automation."""
         return await self._set_schedule(destination, "dawn_simulator", start, end, timeout=timeout)
 
-    async def read_presence_simulator(self, destination: int, *, timeout: float = 15.0) -> presence.PresenceRead | None:
+    async def read_presence_simulator(self, destination: int, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[presence.PresenceRead]:
         """Read-only APK 0x3C presence simulator, routine 1, once.
 
-        Returns PresenceRead, or None when no matching reply arrives.
+        Result.response contains PresenceRead, or None on timeout.
         No activation, scheduling, retries or clock synchronization.
         """
-        return await self._read(
+        response = await self._read(
             presence.presence_get(destination),
             0x3C,
             presence.parse_presence_read,
@@ -862,41 +835,45 @@ class AwoXMeshSession:
             routine=1,
             timeout=timeout,
         )
+        return Result._from_response(response, lambda value: value.valid)
 
     async def write_presence_simulator(self, destination: int, settings: presence.PresenceWritePart) -> None:
         """Send one 0x3B presence configuration without awaiting a device ACK."""
         await self.send(presence.presence_set(destination, settings))
 
     async def set_presence_simulator(
-        self, destination: int, settings: presence.PresenceWritePart, *, timeout: float = 15.0
-    ) -> presence.PresenceSetResponse | None:
+        self, destination: int, settings: presence.PresenceWritePart, *, timeout: float = DEFAULT_REPLY_TIMEOUT
+    ) -> Result[presence.PresenceSetResponse]:
         """One original 0x3B configuration write; no automatic recovery.
 
         settings is PresenceWritePart, usually derived from an explicit
         read. A positive 0x00 ACK is not proof of stored values/execution.
         This call does not toggle, retry, read back or restore automatically.
         """
-        return await self._read(
+        response = await self._read(
             presence.presence_set(destination, settings), 0x3B,
             presence.parse_presence_set, target=destination, routine=1,
             timeout=timeout,
         )
+        return Result._from_response(response, lambda value: value.success)
 
-    async def read_pir_settings(self, destination: int, *, timeout: float = 15.0) -> pir.PirSettings | None:
+    async def read_pir_settings(self, destination: int, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[pir.PirSettings]:
         """0x12 addressed query; reply has no source address or request ID."""
         # No response target: serialize all 0x12 PIR reads across destinations.
-        return await self._read(
+        response = await self._read(
             pir.pir_settings_get(destination), 0x12,
             lambda reply: pir.PirSettings.decode(reply[1:10]), timeout=timeout,
         )
+        return Result._from_response(response)
 
-    async def read_pir_luminosity_raw(self, destination: int, *, timeout: float = 15.0) -> int | None:
-        """0x13 addressed query; returns raw 0..255 or None, not lux."""
+    async def read_pir_luminosity_raw(self, destination: int, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[int]:
+        """0x13 addressed query; returns Result containing raw 0..255, not lux."""
         # A short reply raises IndexError in the decoder and is not consumed.
-        return await self._read(
+        response = await self._read(
             pir.pir_luminosity_get(destination), 0x13,
             lambda reply: reply[1], timeout=timeout,
         )
+        return Result._from_response(response)
 
     async def set_pir_settings(self, settings: pir.PirSettings) -> None:
         """Send one unaddressed 0x11 PIR configuration. No device ACK is awaited."""
@@ -947,13 +924,24 @@ class AwoXMeshSession:
         self, destination: int, zone: int, hue_degrees: float, saturation_percent: float
     ) -> None:
         """Send hue in degrees (0..360) and saturation in percent (0..100) for a zone."""
-        hue, saturation = lighting.hsv_to_native(hue_degrees, saturation_percent / 100)
+        hue, saturation = lighting.hs_to_native(hue_degrees, saturation_percent)
         await self.set_dual_zone_hs_raw(destination, zone, hue, saturation)
 
     async def set_dual_zone_color_temperature_kelvin(self, destination: int, zone: int, kelvin: int) -> None:
         """Convert Kelvin to mired and send one dual-zone temperature command."""
         await self.set_dual_zone_color_temperature_mired(
             destination, zone, lighting.mired_from_kelvin(kelvin)
+        )
+
+    async def set_dual_zone_color_temperature_percent(
+        self, destination: int, zone: int, percent: int, *,
+        temperature_range_kelvin: tuple[int, int] | None = None,
+    ) -> None:
+        """Convert warmth to mired and send one zone temperature command."""
+        await self.set_dual_zone_color_temperature_mired(
+            destination, zone, lighting.mired_from_percent(
+                percent, temperature_range_kelvin=temperature_range_kelvin
+            ),
         )
 
     async def set_dual_zone_color_temperature_mired(self, destination: int, zone: int, mired: int) -> None:
@@ -978,8 +966,8 @@ class AwoXMeshSession:
         await self.send(clock.build_time_with_timezone(unix_milliseconds, posix_rule))
 
     async def set_time_with_timezone(
-        self, unix_milliseconds: int, posix_rule: str, *, timeout: float = 5.0
-    ) -> clock.Time29Ack | None:
+        self, unix_milliseconds: int, posix_rule: str, *, timeout: float = DEFAULT_REPLY_TIMEOUT
+    ) -> Result[clock.Time29Ack]:
         """Send 0x29 and wait for its result. The caller schedules any 0x30 write."""
         if not _valid_timeout(timeout, maximum=60):
             raise ValueError("timeout must be positive and at most 60 seconds")
@@ -992,8 +980,9 @@ class AwoXMeshSession:
                 0x29, timeout=timeout,
             )
             notification = await receipt.wait()
-        return (clock.Time29Ack(notification.payload[2], notification.payload)
+        response = (clock.parse_time29_ack(notification)
                 if notification is not None else None)
+        return Result._from_response(response, lambda value: value.success)
 
     async def set_mesh_credentials(self, name: str | bytes, password: str | bytes) -> None:
         """Write the supplied mesh name and password to the current connection.

@@ -27,12 +27,34 @@ class AwoXModel:
     protocol: Literal["modern"]
 
     @property
+    def properties(self) -> tuple[str, ...] | None:
+        """Return the app descriptor properties in their original order."""
+        from .model_properties import lookup_model_properties
+
+        return lookup_model_properties(self.name)
+
+    @property
+    def is_dual_zone(self) -> bool:
+        """Whether the app descriptor defines Dual Zone controls."""
+        return self.zone_properties(0) is not None
+
+    @property
+    def fixed_white_picker_percent(self) -> int | None:
+        """Return the app's fixed white-picker percentage when defined."""
+        from .model_properties import lookup_fixed_white_picker_percent
+
+        return lookup_fixed_white_picker_percent(self.name)
+
+    def zone_properties(self, zone: int) -> tuple[str, ...] | None:
+        """Return app controls for zone 0 or 1, or None if unavailable."""
+        from .model_properties import lookup_dual_zone_properties
+
+        return lookup_dual_zone_properties(self.name, zone)
+
+    @property
     def color_temperature_range_kelvin(self) -> tuple[int, int] | None:
         """Return (min, max) for adjustable white, or None if unavailable."""
-        from .model_properties import lookup_dual_zone_properties, lookup_model_properties
-
-        properties = lookup_model_properties(self.name) or ()
-        if "white_temperature" in properties or lookup_dual_zone_properties(self.name, 0):
+        if "white_temperature" in (self.properties or ()) or self.is_dual_zone:
             return _COLOR_TEMPERATURE_RANGES_KELVIN.get(
                 self.name, _DEFAULT_COLOR_TEMPERATURE_RANGE_KELVIN
             )

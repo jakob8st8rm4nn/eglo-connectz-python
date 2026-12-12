@@ -9,7 +9,7 @@ A, B = (54113, 40157)
 KNOWN = {A: '11:22:33:44:55:66', B: 'AA:BB:CC:DD:EE:99'}
 ORIGINAL = bytes.fromhex('3c 61 d3 01 ff e9 50 b9 00 00 00 0f 0f c0 3f 84 00 00 00 00')
 PART = PresenceWritePart.from_read(parse_presence_read(ORIGINAL))
-MODIFIED = PART.with_half_hour_slot(20, True)
+MODIFIED = PART.with_changes(slot_changes={20: True})
 
 def ack(addr=A, status=0, routine=1, action=59):
     return b';' + addr.to_bytes(2, 'little') + bytes((status, action, routine)) + bytes(14)
@@ -26,15 +26,15 @@ class CodecTests(unittest.TestCase):
         self.assertEqual(sum((a != b for a, b in zip(PART.settings, MODIFIED.settings))), 1)
         self.assertEqual(PART.settings[6:12], bytes.fromhex('00 00 0f 0f c0 3f'))
         self.assertEqual(MODIFIED.settings[6:12], bytes.fromhex('00 00 1f 0f c0 3f'))
-        self.assertEqual(MODIFIED.with_half_hour_slot(20, False), PART)
-        self.assertEqual(MODIFIED.with_half_hour_slot(20, True), MODIFIED)
+        self.assertEqual(MODIFIED.with_changes(slot_changes={20: False}), PART)
+        self.assertEqual(MODIFIED.with_changes(slot_changes={20: True}), MODIFIED)
         self.assertEqual(MODIFIED.settings[12:], PART.settings[12:])
-        self.assertEqual(PART.with_enabled(True).settings[0], 129)
+        self.assertEqual(PART.with_changes(enabled=True).settings[0], 129)
 
     def test_all_48_slots_are_addressable(self):
         for i in range(48):
             with self.subTest(i=i):
-                new = PresenceWritePart(bytes.fromhex('01') + bytes(13)).with_half_hour_slot(i, True)
+                new = PresenceWritePart(bytes.fromhex('01') + bytes(13)).with_changes(slot_changes={i: True})
                 self.assertEqual(new.settings[6 + i // 8], 1 << i % 8)
                 self.assertEqual(sum((x.bit_count() for x in new.settings[6:12])), 1)
 
@@ -46,10 +46,10 @@ class CodecTests(unittest.TestCase):
             PresenceWritePart(b'\x02' + bytes(13))
         for index in (-1, 48, True, 1.5, '3'):
             with self.subTest(index=index), self.assertRaises(ValueError):
-                PART.with_half_hour_slot(index, True)
+                PART.with_changes(slot_changes={index: True})
         for flag in (1, None, 'yes'):
             with self.subTest(flag=flag), self.assertRaises(TypeError):
-                PART.with_half_hour_slot(1, flag)
+                PART.with_changes(slot_changes={1: flag})
         with self.assertRaises(TypeError):
             ExtendedCommandBuilder(A).presence_set(b'\x01' + bytes(13))
 

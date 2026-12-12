@@ -40,9 +40,9 @@ class EditorExampleRegressions(unittest.TestCase):
     def test_pir_example_does_not_write_if_initial_read_times_out(self):
         source = next(EXAMPLES.glob("app_19_*.py")).read_text(encoding="utf-8")
         tree = ast.parse(source)
-        self.assertIn("if settings is None:", source)
+        self.assertIn("if not settings.success:", source)
         self.assertIn("nothing was written.", source)
-        self.assertLess(source.index("if settings is None:"),
+        self.assertLess(source.index("if not settings.success:"),
                         source.index("await mesh.set_pir_settings("))
         self.assertTrue(tree)
 

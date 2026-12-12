@@ -1,7 +1,9 @@
 """AwoX HomeControl Bluetooth protocol building blocks. Importing performs no I/O."""
 
 from ._validation import is_valid_unicast_mesh_id
+from .lighting import hs_to_native, mired_from_percent, percent_from_mired
 from .authentication import Credentials
+from .result import Result
 from .frames import Frame, ExtendedCommand, ExtendedNotification
 from .session import AwoXMeshSession, Receipt
 from .targets import Lamp, MeshTarget
@@ -14,7 +16,6 @@ from .status import (
     LampStatus,
     StatusStore,
     MeshStatusFrame,
-    parse_lamp_status,
     parse_status_variant,
     status_query,
 )
@@ -25,12 +26,15 @@ from .power_cut import (
     PowerCutSetResponse,
     power_cut_white_scene,
     power_cut_color_scene,
+    power_cut_hs_scene,
+    power_cut_scene_with_changes,
 )
 from .light_settings import (
     LightSettings,
     decode_light_settings,
     routine_white_settings,
     routine_color_settings,
+    routine_hs_settings,
 )
 from .schedule import (
     SchedulePart,
@@ -38,10 +42,11 @@ from .schedule import (
     ScheduleWritePart,
     ScheduleSetResponse,
     ScheduleWriteResult,
+    schedule_end_weekdays_mask,
 )
 from .presence import PresenceRead, PresenceWritePart, PresenceSetResponse
 from .pir import PirSettings, SceneConfig
-from .clock import Time29Ack
+from .clock import Time29Ack, parse_time29_ack
 from .timezone_rule import (
     AndroidTransitionRule,
     apk_posix_offset,

@@ -36,15 +36,15 @@ class ReadCompletenessTests(unittest.TestCase):
 
     def test_pairs_require_the_exact_start_and_end_routines(self):
         for name, expected in (('nightlight', (5, 6)), ('dawn_simulator', (7, 8))):
-            for first in (2, 3, 5, 6, 7, 8):
-                for last in (2, 3, 5, 6, 7, 8):
+            for first in (2, 3, 4, 5, 6, 7, 8):
+                for last in (2, 3, 4, 5, 6, 7, 8):
                     with self.subTest(name=name, first=first, last=last):
                         value = ScheduleRead(A, name, parse_schedule_read(reply(routine=first)), parse_schedule_read(reply(routine=last)))
                         self.assertEqual(value.complete, (first, last) == expected)
 
     def test_single_routines_still_require_their_one_record(self):
         for name, expected in (('timer', 2), ('program', 3)):
-            for routine in (2, 3, 5, 6, 7, 8):
+            for routine in (2, 3, 4, 5, 6, 7, 8):
                 with self.subTest(name=name, routine=routine):
                     part = parse_schedule_read(reply(routine=routine))
                     self.assertEqual(ScheduleRead(A, name, part, None).complete, routine == expected)
@@ -66,13 +66,13 @@ class ReadCompletenessTests(unittest.TestCase):
 class CodecTests(unittest.TestCase):
 
     def test_apk_query_vector_all_four_routines(self):
-        for routine in (2, 3, 5, 6, 7, 8):
+        for routine in (2, 3, 4, 5, 6, 7, 8):
             cmd = ExtendedCommandBuilder(A).schedule_get(routine)
             self.assertEqual(cmd.plaintext[3:], bytes((53,)) + A.to_bytes(2, 'little') + bytes((routine,)))
             self.assertEqual(cmd.plaintext[2], 4)
 
     def test_query_rejects_invalid_routine_without_sending(self):
-        for routine in (0, 1, 4, 9, 255, -1, '5', True, None):
+        for routine in (0, 1, 9, 255, -1, '5', True, None):
             with self.subTest(routine=routine), self.assertRaises(ValueError):
                 ExtendedCommandBuilder(A).schedule_get(routine)
 
@@ -89,7 +89,7 @@ class CodecTests(unittest.TestCase):
         part = parse_schedule_read(raw)
         self.assertEqual((part.mesh_id, part.routine_id, part.enabled, part.error_code), (A, 5, True, None))
         self.assertEqual((part.time_mode, part.hour, part.minute, part.minutes), (1, 6, 30, None))
-        self.assertEqual((part.repeat, part.weekdays_mask, part.fade_minutes), (True, 10, 10))
+        self.assertEqual((part.repeat, part.weekdays_mask, part.transition_minutes), (True, 10, 10))
         self.assertEqual((part.light_fields, part.current_part, part.total_part), (bytes((1, 50, 153, 0)), 0, 1))
         self.assertEqual(part.raw_response, raw)
 
@@ -112,7 +112,7 @@ class CodecTests(unittest.TestCase):
         self.assertEqual(part.routine_id, 5)
 
     def test_rejects_malformed_or_unrelated_reply(self):
-        for raw in (b'', b'5', b'5\x00\x00\x85\x00\x00', b'4' + reply()[1:], reply(routine=4), b'5\x00\x00\xff\x01\x04'):
+        for raw in (b'', b'5', b'5\x00\x00\x85\x00\x00', b'4' + reply()[1:], reply(routine=9), b'5\x00\x00\xff\x01\x09'):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 parse_schedule_read(raw)
 if __name__ == '__main__':

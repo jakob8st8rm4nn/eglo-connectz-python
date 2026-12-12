@@ -41,10 +41,19 @@ class ModelPropertiesTests(unittest.TestCase):
         self.assertEqual(older, newer)
         self.assertEqual(len(newer), 48)
         for name, (properties, _) in newer.items():
-            if lookup_model(name) is not None:
-                self.assertEqual(lookup_model_properties(name), properties)
-            else:
-                self.assertIsNone(lookup_model_properties(name))
+            with self.subTest(model=name):
+                model = lookup_model(name)
+                assert model is not None
+                self.assertEqual(model.properties, properties)
+                self.assertEqual(model.properties, lookup_model_properties(name))
+                self.assertEqual(
+                    model.is_dual_zone, lookup_dual_zone_properties(name, 0) is not None
+                )
+                for zone in (0, 1, -1, 2, True):
+                    self.assertEqual(model.zone_properties(zone), lookup_dual_zone_properties(name, zone))
+                self.assertEqual(
+                    model.fixed_white_picker_percent, lookup_fixed_white_picker_percent(name)
+                )
 
     def test_rgb_tunable_and_dimmable_property_boundaries(self):
         rgb = lookup_model_properties('EGLO-ZM-RGB-TW')

@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.4.0] - 2026-12-13
+
+- Read and write both time-program slots through the program API.
+- Return `Result[T]` from device reads and confirmed writes, preserving decoded responses and partial results.
+- Default device reply timeouts to 15 seconds per GATT write, including each part of paired routines.
+- Add immutable schedule, presence and power-cut scene edits plus temperature and color conversions.
+- Use `transition_ms` for immediate commands and `transition_minutes` for stored routines.
+- Expose the timer's reported minutes and add never-off and weekday helpers for paired routines.
+- Add `write_timer()` and `write_program()` for writes without a device ACK wait.
+- Expose `hs_to_native()`, `parse_time29_ack()` and model descriptor accessors on `AwoXModel`.
+- Remove `parse_lamp_status()` from the public API.
+
 ## [1.3.1] - 2026-12-05
 
 - Report a color temperature range of 2700-6500 K for EGLO-ZM-TW lamps.

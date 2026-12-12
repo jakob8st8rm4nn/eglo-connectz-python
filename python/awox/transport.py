@@ -1,7 +1,7 @@
 """Async transport boundary and serialized GATT operations, with no import-time I/O.
 
 Queue semantics follow n7.d: one outstanding request, 30-second watchdog,
-stale connection rejection, close on timeout. See documentation/ARCHITECTURE.md.
+stale connection rejection, close on timeout. See docs/ARCHITECTURE.md.
 """
 
 from __future__ import annotations

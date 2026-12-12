@@ -1,19 +1,53 @@
 """APK 1.14.10/1.14.11 mesh schedule configuration and replies.
 
 Read-only queries/responses use 0x35; configuration writes/replies use
-0x33, as documented by j9.e/i9.e, j9.r/i9.r and h9.i/g9.j. No firmware timing, persistence or slot count
-is inferred. In particular a read is NOT a command to enable an automation.
+0x33, as documented by j9.e/i9.e, j9.r/i9.r and h9.i/g9.j. Read operations do not enable automations. A write response and a stored
+readback describe different protocol operations.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .light_settings import LightSettings, decode_light_settings
-from ._numeric import _weekdays_byte
+from .light_settings import LightSettings, decode_light_settings, _edit_light_fields
+from ._numeric import _UNSET, Unset, _flag, _edit_weekdays, _integer
 
 SCHEDULE_PAIRS = {"nightlight": (5, 6), "dawn_simulator": (7, 8)}
-SCHEDULE_SINGLE_READS = {"timer": 2, "program": 3}  # APK i9.e: single 0x35 query
+SCHEDULE_SINGLE_READS = {"timer": 2, "program": 3}  # Default single-part routines
+
+
+def _program_routine(slot: int) -> int:
+    if type(slot) is not int or slot not in (1, 2):
+        raise ValueError("program slot must be 1 or 2")
+    return SCHEDULE_SINGLE_READS["program"] + slot - 1
+
+
+def _single_routine(property_name: str, slot: int) -> int:
+    return _program_routine(slot) if property_name == "program" else SCHEDULE_SINGLE_READS[property_name]
+
+
+def schedule_end_weekdays_mask(
+    weekdays_mask: int,
+    start_time: tuple[int, int],
+    end_time: tuple[int, int],
+) -> int:
+    """Return the end routine's weekdays for a finite clock-time window.
+
+    Bits 0..6 represent Sunday..Saturday. An end earlier than the start
+    belongs to the next calendar day. Equal times are not shifted. This helper
+    does not determine execution order. The repeat bit is not part of the
+    mask. For never-off, disable the end routine instead of using this helper.
+    No schedule bytes are changed and no device I/O is performed.
+    """
+    _integer(weekdays_mask, 0, 0x7F, "weekdays_mask")
+    for name, value in (("start_time", start_time), ("end_time", end_time)):
+        if not isinstance(value, tuple) or len(value) != 2:
+            raise ValueError(f"{name} must be an (hour, minute) tuple")
+        _integer(value[0], 0, 23, f"{name} hour")
+        _integer(value[1], 0, 59, f"{name} minute")
+    if end_time < start_time:
+        return ((weekdays_mask << 1) & 0x7F) | (weekdays_mask >> 6)
+    return weekdays_mask
 
 
 @dataclass(frozen=True)
@@ -29,11 +63,28 @@ class SchedulePart:
     minute: int | None
     repeat: bool | None
     weekdays_mask: int | None
-    fade_minutes: int | None
+    transition_minutes: int | None
     light_fields: bytes | None
     current_part: int | None
     total_part: int | None
     raw_response: bytes
+
+    @property
+    def remaining_minutes(self) -> int | None:
+        """Device-reported timer duration/remainder, even when disabled.
+
+        Check enabled separately; the value does not prove a running
+        countdown or reveal its originally configured duration. None for
+        other routines or errors.
+        """
+        return self.minutes if self.valid and self.routine_id == 2 and self.time_mode == 0 else None
+
+    @property
+    def never_off(self) -> bool | None:
+        """Recognize the disabled 31:63 marker on end routines 6 and 8."""
+        if not self.valid or self.routine_id not in (6, 8):
+            return None
+        return self.is_clock_sentinel and self.enabled is False
 
     @property
     def valid(self) -> bool:
@@ -53,13 +104,14 @@ class SchedulePart:
     def is_clock_sentinel(self) -> bool:
         """True only for the APK-recognized time_mode=1, 31:63 marker.
 
-        The firmware meaning of this marker is not inferred.
+        Never-off uses this marker together with a disabled end routine.
+        This property checks the time marker only.
         """
         return self.time_mode == 1 and self.hour == 31 and self.minute == 63
 
     @property
     def clock_extra_flag(self) -> bool | None:
-        """APK f9798n: raw[5] bit 6 in clock mode; purpose not yet proven."""
+        """Raw clock-hour bit 6; no assigned public function."""
         if self.time_mode in (None, 0):
             return None
         return bool(self.raw_response[5] & 0x40)
@@ -67,10 +119,10 @@ class SchedulePart:
 
 @dataclass(frozen=True)
 class ScheduleRead:
-    """An addressed schedule read. Timer (2) and program (3) are single-part; 5/6 and 7/8 are pairs.
+    """An addressed schedule read. Timer (2) and program (3/4) are single-part; 5/6 and 7/8 are pairs.
 
     For a pair, end=None means missing response, not firmware confirmation
-    that the end routine does not exist. For program routine 3, complete
+    that the end routine does not exist. For program routines 3/4, complete
     means ONE addressed valid reply, not proof of all program slots.
     """
 
@@ -78,6 +130,7 @@ class ScheduleRead:
     property_name: str
     start: SchedulePart
     end: SchedulePart | None
+    slot: int = 1
 
     @property
     def complete(self) -> bool:
@@ -86,7 +139,7 @@ class ScheduleRead:
             return (
                 self.start.valid
                 and self.start.mesh_id == self.mesh_id
-                and self.start.routine_id == SCHEDULE_SINGLE_READS[self.property_name]
+                and self.start.routine_id == _single_routine(self.property_name, self.slot)
                 and self.end is None
             )
         if self.property_name not in SCHEDULE_PAIRS:
@@ -102,6 +155,33 @@ class ScheduleRead:
             and self.end.routine_id == end_routine
         )
 
+    @property
+    def remaining_minutes(self) -> int | None:
+        """Reported timer value from a complete read; check start.enabled separately."""
+        return self.start.remaining_minutes if self.complete and self.property_name == "timer" else None
+
+    @property
+    def never_off(self) -> bool | None:
+        if not self.complete or self.property_name not in SCHEDULE_PAIRS or self.end is None:
+            return None
+        return self.end.never_off
+
+    def write_parts_with_enabled(self, enabled: bool) -> tuple[ScheduleWritePart, ...]:
+        """Build changes from a complete read, keeping never-off ends disabled.
+
+        No I/O, no automatic weekday shift, and no fabricated end time.
+        An end with the 31:63 marker is never enabled by this helper.
+        """
+        _flag(enabled, "enabled")
+        if not self.complete:
+            raise ValueError("a complete schedule read is required")
+        start = ScheduleWritePart.from_read(self.start).with_changes(enabled=enabled)
+        if self.end is None:
+            return (start,)
+        end = ScheduleWritePart.from_read(self.end).with_changes(
+            enabled=enabled and not self.end.is_clock_sentinel)
+        return (start, end)
+
 
 def parse_schedule_read(decrypted_response: bytes) -> SchedulePart:
     """Decode only fields established in g9.j.e's 0x35 receiver.
@@ -116,12 +196,12 @@ def parse_schedule_read(decrypted_response: bytes) -> SchedulePart:
     if len(decrypted_response) < 6 or decrypted_response[0] != 0x35:
         raise ValueError("expected decrypted 0x35 schedule response")
     if decrypted_response[3] == 0xFF:
-        if decrypted_response[5] not in (2, 3, 5, 6, 7, 8):
+        if decrypted_response[5] not in (2, 3, 4, 5, 6, 7, 8):
             raise ValueError("unexpected schedule-error routine ID")
     else:
         if len(decrypted_response) < 13:
             raise ValueError("valid schedule reply needs at least 13 bytes")
-        if decrypted_response[3] & 0x7F not in (2, 3, 5, 6, 7, 8):
+        if decrypted_response[3] & 0x7F not in (2, 3, 4, 5, 6, 7, 8):
             raise ValueError("unexpected schedule routine ID")
     raw = bytes(decrypted_response)
     if len(raw) < 6 or raw[0] != 0x35:
@@ -129,7 +209,7 @@ def parse_schedule_read(decrypted_response: bytes) -> SchedulePart:
     mesh_id = int.from_bytes(raw[1:3], "little")
     if raw[3] == 0xFF:
         routine = raw[5]
-        if routine not in (2, 3, 5, 6, 7, 8):
+        if routine not in (2, 3, 4, 5, 6, 7, 8):
             raise ValueError("unexpected schedule-error routine ID")
         return SchedulePart(
             mesh_id,
@@ -151,7 +231,7 @@ def parse_schedule_read(decrypted_response: bytes) -> SchedulePart:
     if len(raw) < 13:
         raise ValueError("valid schedule reply needs at least 13 bytes")
     routine = raw[3] & 0x7F
-    if routine not in (2, 3, 5, 6, 7, 8):
+    if routine not in (2, 3, 4, 5, 6, 7, 8):
         raise ValueError("unexpected schedule routine ID")
     # APK g9.j.e forces routine 2 (timer) to relative duration mode.
     mode = 0 if routine == 2 else raw[4] & 3
@@ -199,8 +279,8 @@ class ScheduleWritePart:
         if len(settings) != 10:
             raise ValueError("schedule settings must contain precisely ten bytes")
         object.__setattr__(self, "settings", settings)
-        if self.routine_id not in (2, 3, 5, 6, 7, 8):
-            raise ValueError("supported schedule routine IDs are 2, 3, 5, 6, 7, 8")
+        if self.routine_id not in (2, 3, 4, 5, 6, 7, 8):
+            raise ValueError("supported schedule routine IDs are 2, 3, 4, 5, 6, 7, 8")
 
     @classmethod
     def from_read(cls, part: SchedulePart) -> "ScheduleWritePart":
@@ -216,19 +296,17 @@ class ScheduleWritePart:
 
     @classmethod
     def timer(
-        cls, minutes: int, light_fields: bytes, *, enabled: bool, fade_minutes: int = 0
+        cls, minutes: int, light_fields: bytes, *, enabled: bool,
+        transition_minutes: int = 0
     ) -> "ScheduleWritePart":
         """Create relative timer routine 2; no implicit device read or write.
 
         Unspecified fields start at zero, as in the APK encoder's buffer.
         Use from_read when editing a device's existing settings instead.
         """
-        return (
-            cls(b"\x02" + bytes(9))
-            .with_duration_minutes(minutes)
-            .with_light_fields(light_fields)
-            .with_fade_minutes(fade_minutes)
-            .with_enabled(enabled)
+        return cls(b"\x02" + bytes(9)).with_changes(
+            duration_minutes=minutes, light_fields=light_fields, transition_minutes=transition_minutes,
+            enabled=enabled
         )
 
     @classmethod
@@ -242,103 +320,99 @@ class ScheduleWritePart:
         enabled: bool,
         weekdays_mask: int = 0,
         repeat: bool = False,
-        fade_minutes: int = 0,
+        transition_minutes: int = 0,
     ) -> "ScheduleWritePart":
-        """Create clock mode 1 for program (3), nightlight (5/6), dawn (7/8).
+        """Create clock mode 1 for program (3/4), nightlight (5/6), dawn (7/8).
 
         Sunday is weekday bit 0. Other raw time modes/flags are retained by
         from_read; this builder does not assign them unproven meanings.
         Paired writes set their part markers in the existing send path.
         """
-        if type(routine_id) is not int or routine_id not in (3, 5, 6, 7, 8):
-            raise ValueError("clock routine ID must be 3, 5, 6, 7 or 8")
-        return (
-            cls(bytes((routine_id, 1)) + bytes(8))
-            .with_clock_time(hour, minute)
-            .with_weekdays(weekdays_mask, repeat)
-            .with_light_fields(light_fields)
-            .with_fade_minutes(fade_minutes)
-            .with_enabled(enabled)
+        if type(routine_id) is not int or routine_id not in (3, 4, 5, 6, 7, 8):
+            raise ValueError("clock routine ID must be 3, 4, 5, 6, 7 or 8")
+        return cls(bytes((routine_id, 1)) + bytes(8)).with_changes(
+            clock_time=(hour, minute), weekdays_mask=weekdays_mask, repeat=repeat,
+            light_fields=light_fields, transition_minutes=transition_minutes,
+            enabled=enabled,
         )
-
-    def with_light_fields(self, light_fields: bytes) -> "ScheduleWritePart":
-        """Replace only the four light bytes; use routine_*_settings to build them."""
-        if not isinstance(light_fields, (bytes, bytearray)) or len(light_fields) != 4:
-            raise ValueError("routine light fields must contain exactly four bytes")
-        return ScheduleWritePart(
-            self.settings[:5] + bytes(light_fields) + self.settings[9:]
-        )
-
-    def with_fade_minutes(self, minutes: int) -> "ScheduleWritePart":
-        """Update the six-bit fade field; preserve its two unknown high bits."""
-        if type(minutes) is not int or not 0 <= minutes <= 63:
-            raise ValueError("fade_minutes must be an integer 0..63")
-        raw = bytearray(self.settings)
-        raw[4] = (raw[4] & 0xC0) | minutes
-        return ScheduleWritePart(bytes(raw))
 
     @property
     def routine_id(self) -> int:
-        """Routine ID stored in the low seven bits of the first setting byte."""
         return self.settings[0] & 0x7F
 
     @property
     def enabled(self) -> bool:
-        """Enable flag stored in the high bit of the first setting byte."""
         return bool(self.settings[0] & 0x80)
 
-    def with_enabled(self, enabled: bool) -> "ScheduleWritePart":
-        """Update ONLY the original APK routine-enable bit (7)."""
-        if type(enabled) is not bool:
-            raise TypeError("enabled must be bool")
-        raw = bytearray(self.settings)
-        raw[0] = (raw[0] & 0x7F) | (0x80 if enabled else 0)
-        return ScheduleWritePart(bytes(raw))
+    def with_changes(self, *,
+        enabled: bool | Unset = _UNSET,
+        weekdays_mask: int | Unset = _UNSET,
+        repeat: bool | Unset = _UNSET,
+        clock_time: tuple[int, int] | Unset = _UNSET,
+        duration_minutes: int | Unset = _UNSET,
+        transition_minutes: int | Unset = _UNSET,
+        never_off: bool | Unset = _UNSET,
+        power_on: bool | Unset = _UNSET,
+        brightness_percent: int | None | Unset = _UNSET,
+        temperature_kelvin: int | Unset = _UNSET,
+        temperature_mired: int | Unset = _UNSET,
+        temperature_percent: int | Unset = _UNSET,
+        temperature_range_kelvin: tuple[int, int] | None = None,
+        rgb: tuple[int, int, int] | Unset = _UNSET,
+        hs: tuple[float, float] | Unset = _UNSET,
+        candle_enabled: bool | Unset = _UNSET,
+        light_fields: bytes | Unset = _UNSET,
+    ) -> ScheduleWritePart:
+        """Return a new part, no I/O.
 
-    def with_clock_time(self, hour: int, minute: int) -> "ScheduleWritePart":
-        """Update the APK clock fields, retaining mode and the time flag.
-
-        Time mode 0 is a duration and cannot be edited as clock time.
+        never_off=True is an explicit end-routine edit: set the 31:63
+        marker and clear enabled. To leave that mode, supply a valid
+        clock_time; enabling an end with the marker requires a valid time.
+        Other fields are preserved, including raw markers on unrelated edits.
+        No weekday shift or automatic simulated dimming is performed.
         """
-        if type(hour) is not int or not 0 <= hour <= 23:
-            raise ValueError("hour must be 0..23")
-        if type(minute) is not int or not 0 <= minute <= 59:
-            raise ValueError("minute must be 0..59")
-        # The APK always treats routine 2 as a relative-duration timer,
-        # even if the received raw mode bits are nonzero.
-        if self.routine_id == 2 or (self.settings[1] & 3) == 0:
-            raise ValueError(
-                "time mode 0 (including timer routine 2) cannot use wall-clock time"
-            )
         raw = bytearray(self.settings)
-        raw[1] = (raw[1] & 3) | (minute << 2)
-        raw[2] = (raw[2] & 0xE0) | hour
-        return ScheduleWritePart(bytes(raw))
-
-    def with_duration_minutes(self, minutes: int) -> "ScheduleWritePart":
-        """Edit APK's 12-bit relative duration, preserving all unrelated bits.
-
-        For the EGLO timer UI the valid interval is 1..1439 minutes
-        (00:00 is rejected by the Android editor). This is not a request
-        to activate or run the timer. Only timer routine 2 is accepted.
-        """
-        if type(minutes) is not int or not 1 <= minutes <= 1439:
-            raise ValueError("timer duration must be an integer 1..1439 minutes")
-        if self.routine_id != 2:
-            raise ValueError("relative timer routine 2 required")
-        raw = bytearray(self.settings)
-        # The APK decoder forces this routine's effective time mode to 0.
-        # The writer must encode that mode as 0 too, while retaining the
-        # other, unclassified bits 2..3 of the original response byte.
-        raw[1] = (raw[1] & 0x0C) | ((minutes >> 8) << 4)
-        raw[2] = minutes & 0xFF
-        return ScheduleWritePart(bytes(raw))
-
-    def with_weekdays(self, mask: int, repeat: bool) -> "ScheduleWritePart":
-        """Seven days, Sunday=bit0; recurrence=bit7, as original APK."""
-        weekdays = _weekdays_byte(mask, repeat)
-        raw = bytearray(self.settings)
-        raw[3] = weekdays
+        enabled_bit = None if enabled is _UNSET else _flag(enabled, "enabled")
+        is_end_marker = self.routine_id in (6, 8) and raw[1] == ((63 << 2) | 1) and (raw[2] & 31) == 31
+        if never_off is not _UNSET:
+            _flag(never_off, "never_off")
+            if self.routine_id not in (6, 8):
+                raise ValueError("never_off is only defined for end routines 6 and 8")
+            if never_off:
+                if clock_time is not _UNSET or duration_minutes is not _UNSET or enabled_bit == 1:
+                    raise ValueError("never_off conflicts with a time or enabled=True")
+                raw[1] = (63 << 2) | 1
+                raw[2] = (raw[2] & 0xE0) | 31
+                enabled_bit = 0
+            elif clock_time is _UNSET and is_end_marker:
+                raise ValueError("disabling never_off requires an explicit clock_time")
+        if enabled_bit is not None:
+            if enabled_bit and is_end_marker and clock_time is _UNSET:
+                raise ValueError("enabling a never-off end requires an explicit clock_time")
+            raw[0] = (raw[0] & 127) | (enabled_bit << 7)
+        if clock_time is not _UNSET:
+            if duration_minutes is not _UNSET or self.routine_id == 2 or (raw[1] & 3) == 0:
+                raise ValueError("clock time requires a clock routine")
+            hour, minute = clock_time
+            _integer(hour, 0, 23, "hour")
+            _integer(minute, 0, 59, "minute")
+            raw[1] = (raw[1] & 3) | (minute << 2)
+            raw[2] = (raw[2] & 0xE0) | hour
+        if duration_minutes is not _UNSET:
+            if self.routine_id != 2:
+                raise ValueError("relative timer routine 2 required")
+            _integer(duration_minutes, 1, 1439, "timer duration")
+            raw[1] = (raw[1] & 0x0C) | ((duration_minutes >> 8) << 4)
+            raw[2] = duration_minutes & 255
+        raw[3] = _edit_weekdays(raw[3], weekdays_mask, repeat)
+        if transition_minutes is not _UNSET:
+            raw[4] = (raw[4] & 0xC0) | _integer(transition_minutes, 0, 63, "transition_minutes")
+        raw[5:9] = _edit_light_fields(self.settings[5:9],
+            power_on=power_on, brightness_percent=brightness_percent,
+            temperature_kelvin=temperature_kelvin, temperature_mired=temperature_mired,
+            temperature_percent=temperature_percent, temperature_range_kelvin=temperature_range_kelvin,
+            rgb=rgb, hs=hs, candle_enabled=candle_enabled, light_fields=light_fields,
+        )
         return ScheduleWritePart(bytes(raw))
 
 
@@ -373,7 +447,7 @@ class ScheduleSetResponse:
 class ScheduleWriteResult:
     """A completed local write attempt; missing ACK leaves outcome UNKNOWN.
 
-    For timer routine 2 and program routine 3, complete means a positive
+    For timer routine 2 and program routines 3/4, complete means a positive
     0x00 device ACK to their single packet. For paired routines, complete is strictly an observed
     final response code 0 for routine 6/8 after the 0x99 continuation.
     Neither case proves saved settings or actual execution. No implicit readback, retry or rollback is performed.
@@ -384,12 +458,13 @@ class ScheduleWriteResult:
     start_response: ScheduleSetResponse | None
     end_response: ScheduleSetResponse | None
     end_sent: bool
+    slot: int = 1
 
     @property
     def complete(self) -> bool:
         """Whether the requested write or pair has a complete response result."""
         if self.property_name in ("timer", "program"):
-            expected_routine = SCHEDULE_SINGLE_READS[self.property_name]
+            expected_routine = _single_routine(self.property_name, self.slot)
             return bool(
                 not self.end_sent
                 and self.end_response is None
@@ -422,15 +497,11 @@ def parse_schedule_set(decrypted_response: bytes) -> ScheduleSetResponse:
     """
     if not isinstance(decrypted_response, (bytes, bytearray)):
         raise TypeError("schedule write reply must be bytes")
-    if len(decrypted_response) < 6 or decrypted_response[0] != 0x33:
-        raise ValueError("expected decrypted 0x33 schedule reply")
-    if decrypted_response[5] not in (2, 3, 5, 6, 7, 8):
-        raise ValueError("unexpected schedule-write routine ID")
     raw = bytes(decrypted_response)
     if len(raw) < 6 or raw[0] != 0x33:
         raise ValueError("expected decrypted 0x33 schedule reply")
     routine = raw[5]
-    if routine not in (2, 3, 5, 6, 7, 8):
+    if routine not in (2, 3, 4, 5, 6, 7, 8):
         raise ValueError("unexpected schedule-write routine ID")
     return ScheduleSetResponse(
         int.from_bytes(raw[1:3], "little"), raw[3], raw[4], routine, raw
@@ -443,11 +514,11 @@ from .frames import ExtendedCommand, addressed_query
 def schedule_get(destination: int, routine_id: int) -> ExtendedCommand:
     """APK i9.e/j9.e: 35 + addressLE16 + routine ID (read only).
 
-    Routine 2 is timer; 3 is program; 5/6 nightlight; 7/8 dawn.
+    Routine 2 is timer; 3/4 are program slots; 5/6 nightlight; 7/8 dawn.
     Reading a routine never enables or writes the automation.
     """
-    if type(routine_id) is not int or routine_id not in (2, 3, 5, 6, 7, 8):
-        raise ValueError("routine_id must be 2, 3, 5, 6, 7 or 8")
+    if type(routine_id) is not int or routine_id not in (2, 3, 4, 5, 6, 7, 8):
+        raise ValueError("routine_id must be 2, 3, 4, 5, 6, 7 or 8")
     return addressed_query(destination, 0x35, bytes((routine_id,)))
 
 

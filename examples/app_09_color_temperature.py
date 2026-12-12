@@ -1,7 +1,7 @@
 """Change warm white at 3000 K to cooler white at 200 mired (5000 K).
 
-The script switches the lamp on, then demonstrates Kelvin and native mired
-inputs two seconds apart. The temperature commands do not change power or
+The script switches the lamp on, then demonstrates Kelvin, native mired
+and percent inputs two seconds apart. The temperature commands do not change power or
 brightness themselves. Native temperature accepts 153..454 mired. The lamp
 stays on; no status readback is performed.
 """
@@ -40,6 +40,13 @@ async def main():
             # Alternative native mired input. 200 mired is 5000 K.
             await lamp.set_color_temperature_mired(200)
             print("White temperature set to 200 mired (write completed).")
+
+            await asyncio.sleep(2)
+            # Original AwoX warmth scale; no model discovery required.
+            await lamp.set_color_temperature_percent(50)
+            # Optionally use a known model's limits:
+            # await lamp.set_color_temperature_percent(50, temperature_range_kelvin=(2700, 6500))
+            print("White temperature set to 50% (write completed).")
 
 
 if __name__ == "__main__":

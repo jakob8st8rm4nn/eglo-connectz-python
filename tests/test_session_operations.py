@@ -80,6 +80,62 @@ class SessionOperations(unittest.IsolatedAsyncioTestCase):
         return [open_frame(self.transport.key, d).data for c, d, _ in self.transport.writes
                 if c == COMMAND_UUID]
 
+    async def test_timer_and_program_write_without_device_reply(self):
+        lamp = self.session.lamp(ID)
+        timer = schedule.ScheduleWritePart(bytes.fromhex("82 03 14 00 00 00 00 00 00 00"))
+        program = schedule.ScheduleWritePart.clock(3, 10, 0, bytes(4), enabled=True)
+        for name, part, wrong_part in (
+            ("write_timer", timer, program),
+            ("write_program", program, timer),
+        ):
+            for target, args in ((self.session, (ID,)), (lamp, ())):
+                with self.subTest(method=name, target=type(target).__name__):
+                    write = getattr(target, name)
+                    with self.assertRaises(ValueError):
+                        await write(*args, wrong_part)
+                    self.assertEqual(self.commands(), [])
+                    self.assertIsNone(await asyncio.wait_for(write(*args, part), timeout=1))
+                    expected_fields = bytearray(part.settings)
+                    if part.routine_id == 2:
+                        expected_fields[1] &= 0xFC
+                    self.assertEqual(self.commands(), [b"\x33" + ID.to_bytes(2, "little") + expected_fields])
+                    self.transport.writes.clear()
+
+    async def test_program_slots_read_write_and_validate_independently(self):
+        lamp = self.session.lamp(ID)
+        address = ID.to_bytes(2, "little")
+        for proxy, args in ((self.session, (ID,)), (lamp, ())):
+            for slot, routine in ((1, 3), (2, 4)):
+                with self.subTest(target=type(proxy).__name__, slot=slot):
+                    part = schedule.ScheduleWritePart.clock(routine, 14, 0, bytes(4), enabled=True)
+                    kwargs = {} if slot == 1 else {"slot": slot}
+                    self.transport.reply = (0x35, address + part.settings)
+                    read = await proxy.read_program(*args, **kwargs, timeout=.2)
+                    self.assertTrue(read.success)
+                    self.assertEqual(read.response.slot, slot)
+                    self.assertEqual(schedule.ScheduleWritePart.from_read(read.response.start), part)
+                    self.assertEqual(self.commands(), [b"\x35" + address + bytes([routine])])
+                    self.transport.writes.clear()
+
+                    self.transport.reply = (0x33, address + bytes((0, 0x33, routine)))
+                    result = await proxy.set_program(*args, part, **kwargs, timeout=.2)
+                    self.assertTrue(result.success)
+                    self.assertEqual(result.response.slot, slot)
+                    self.assertEqual(self.commands(), [b"\x33" + address + part.settings])
+                    self.transport.writes.clear()
+
+                    self.transport.reply = None
+                    await asyncio.wait_for(proxy.write_program(*args, part, **kwargs), timeout=1)
+                    self.assertEqual(self.commands(), [b"\x33" + address + part.settings])
+                    self.transport.writes.clear()
+                    with self.assertRaises(ValueError):
+                        await proxy.set_program(*args, part, slot=3-slot)
+                    with self.assertRaises(ValueError):
+                        await proxy.write_program(*args, part, slot=3-slot)
+                    with self.assertRaises(ValueError):
+                        await proxy.read_program(*args, slot=True)
+                    self.assertEqual(self.commands(), [])
+
     async def test_truncated_ble_notifications_do_not_interrupt_reception(self):
         received = self.session.notifications_received
         for size in (0, 1, 16):
@@ -110,7 +166,7 @@ class SessionOperations(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.session._receipts)
 
         self.transport.reply = (0x29, bytes(19))
-        result = await self.session.set_time_with_timezone(instant, rule)
+        result = (await self.session.set_time_with_timezone(instant, rule)).response
         self.assertTrue(result.success)
         self.assertEqual(len(self.commands()), 2)
         self.assertEqual(self.commands()[0], self.commands()[1])
@@ -254,7 +310,7 @@ class SessionOperations(unittest.IsolatedAsyncioTestCase):
         # Supported layout: addr, endpoint/format, model LE, MAC tail, marker, light.
         payload = bytes.fromhex('3412010000') + bytes.fromhex('9620') + bytes.fromhex('33221138') + bytes.fromhex('01018000000060')
         self.transport.reply = (0x82, payload)
-        status = await self.session.read_status(ID, timeout=.03)
+        status = (await self.session.read_status(ID, timeout=.03)).response
         self.assertIsNotNone(status)
 
     async def test_dual_zone_setters_reject_unknown_zones_without_sending(self):
@@ -365,7 +421,7 @@ class SessionOperations(unittest.IsolatedAsyncioTestCase):
     async def test_read_full_mac_status_requires_known_lamp_and_exact_mac(self):
         payload = bytes.fromhex("3412 01 0100 33221138c1a4 01 11 80 4d01 50be 60")
         self.transport.reply = (0x80, payload)
-        self.assertIsNone(await self.session.read_status(ID, timeout=.01))
+        self.assertIsNone((await self.session.read_status(ID, timeout=.01)).response)
         self.assertIn((ID, 1), self.session.mesh_states)
         await self.session.disconnect()
         self.session = AwoXMeshSession(
@@ -377,10 +433,10 @@ class SessionOperations(unittest.IsolatedAsyncioTestCase):
             invalid = bytearray(payload)
             invalid[offset] = replacement
             self.transport.reply = (0x80, invalid)
-            self.assertIsNone(await self.session.lamp(ID).read_status(timeout=.01))
+            self.assertIsNone((await self.session.lamp(ID).read_status(timeout=.01)).response)
 
         self.transport.reply = (0x80, payload)
-        status = await self.session.lamp(ID).read_status(timeout=.1)
+        status = (await self.session.lamp(ID).read_status(timeout=.1)).response
         self.assertIsNotNone(status)
         self.assertIsNone(status.product_code)
         self.assertEqual(status.white_temperature_mired, 333)
@@ -399,7 +455,7 @@ class SessionOperations(unittest.IsolatedAsyncioTestCase):
                 payload = bytes.fromhex("3412 01 0000 9620 33221138 01")
                 payload += bytes((mode, 128, percent, 80, 190, 0x60)) + tail
                 self.transport.reply = (0x82, payload)
-                result = await self.session.read_status(ID, timeout=.1)
+                result = (await self.session.read_status(ID, timeout=.1)).response
                 self.assertIsNotNone(result)
                 self.assertEqual(result.white_temperature_mired, mired)
                 self.assertEqual(result.temperature_percent_raw, None if hue else percent)
@@ -410,7 +466,7 @@ class SessionOperations(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.commands(), [bytes.fromhex("0a3412")] * 3)
         self.transport.reply = (0x82, payload[:7] + b"\x00" + payload[8:])
-        self.assertIsNone(await self.session.read_status(ID, timeout=.01))
+        self.assertIsNone((await self.session.read_status(ID, timeout=.01)).response)
 
 
     async def test_duplicate_pending_window_is_rejected_before_second_write(self):
@@ -422,7 +478,7 @@ class SessionOperations(unittest.IsolatedAsyncioTestCase):
 
     async def test_enabled_schedule_read_masks_flag_before_routine_match(self):
         self.transport.reply = (0x35, bytes.fromhex('341285810000ff0001144d0111'))
-        result = await self.session.read_schedule_part(ID, 5, timeout=.02)
+        result = (await self.session.read_schedule_part(ID, 5, timeout=.02)).response
         self.assertIsNotNone(result)
         self.assertEqual(result.routine_id, 5)
         self.assertTrue(result.enabled)
@@ -436,7 +492,7 @@ class SessionOperations(unittest.IsolatedAsyncioTestCase):
 
     async def test_wrong_mac_status_cannot_satisfy_active_read(self):
         self.transport.reply = (0x80, bytes.fromhex('34120100009620010203040101804d0150be60'))
-        self.assertIsNone(await self.session.read_status(ID, timeout=.01))
+        self.assertIsNone((await self.session.read_status(ID, timeout=.01)).response)
 
     async def test_no_wait_receipt_expires_without_leaking_session_state(self):
         await self.session.send_and_track_reply(groups.get_mesh_groups(ID), 0x08, target=ID, timeout=.005)
@@ -484,13 +540,13 @@ class SessionOperations(unittest.IsolatedAsyncioTestCase):
 
     async def test_schedule_error_reply_keeps_its_code_instead_of_timing_out(self):
         self.transport.reply = (0x35, bytes.fromhex('3412ff8205'))
-        result = await self.session.read_schedule_part(ID, 5, timeout=.02)
+        result = (await self.session.read_schedule_part(ID, 5, timeout=.02)).response
         self.assertIsNotNone(result)
         self.assertEqual(result.error_code, 0x82)
 
     async def test_presence_error_reply_keeps_its_code_instead_of_timing_out(self):
         self.transport.reply = (0x3C, bytes.fromhex('3412ff8201'))
-        result = await self.session.read_presence_simulator(ID, timeout=.02)
+        result = (await self.session.read_presence_simulator(ID, timeout=.02)).response
         self.assertIsNotNone(result)
         self.assertEqual(result.error_code, 0x82)
 

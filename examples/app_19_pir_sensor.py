@@ -59,20 +59,21 @@ async def main():
         ) as mesh:
             # These reads are addressed, but the replies have no source ID.
             settings = await mesh.read_pir_settings(MESH_ID, timeout=15)
-            if settings is None:
+            if not settings.success:
                 print("PIR settings: no matching reply within 15 seconds; nothing was written.")
                 return
+            assert settings.response is not None
             print("PIR settings:", settings)
-            print("  NIGHT light action:", settings.nightlight)
-            print("  MOTION light action:", settings.motion)
-            print("  Sensitivity (raw):", settings.sensitivity)
-            print("  Timeout (raw):", settings.timeout)
-            print("  Motion enabled:", settings.motion_enabled)
-            print("  Nightlight enabled:", settings.nightlight_enabled)
-            print("  Luminosity threshold index:", settings.luminosity_threshold)
-            print("  Reserved flags (raw):", f"0x{settings.reserved_flags_raw:02X}")
+            print("  NIGHT light action:", settings.response.nightlight)
+            print("  MOTION light action:", settings.response.motion)
+            print("  Sensitivity (raw):", settings.response.sensitivity)
+            print("  Timeout (raw):", settings.response.timeout)
+            print("  Motion enabled:", settings.response.motion_enabled)
+            print("  Nightlight enabled:", settings.response.nightlight_enabled)
+            print("  Luminosity threshold index:", settings.response.luminosity_threshold)
+            print("  Reserved flags (raw):", f"0x{settings.response.reserved_flags_raw:02X}")
 
-            # A raw light-level byte or None; no conversion to lux is known.
+            # The result contains a raw light-level byte, not lux.
             luminosity = await mesh.read_pir_luminosity_raw(MESH_ID, timeout=15)
             print("Ambient light (raw 0..255, not lux):", luminosity)
 

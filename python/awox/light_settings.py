@@ -12,13 +12,10 @@ from dataclasses import dataclass
 import math
 
 from .pir import WIRE_TO_PRESET
-from ._numeric import _f32, _integer, percentage_to_value
-
-
-def _routine_flags(power_on: bool, candle_enabled: bool) -> int:
-    if type(power_on) is not bool or type(candle_enabled) is not bool:
-        raise TypeError("power_on and candle_enabled must be bool")
-    return int(power_on) | (int(candle_enabled) << 4)
+from ._numeric import _f32, _integer, _flag, _UNSET, Unset
+from .lighting import (MIN_MIREDS, MAX_MIREDS, mired_from_kelvin, _mired_from_percent,
+                       percent_from_mired, _kelvin_from_mired, _hs_from_native,
+                       _rgb_from_hs, _rgb_to_hsv, hsv_to_native)
 
 
 def _routine_brightness(value: int | None) -> int:
@@ -26,24 +23,115 @@ def _routine_brightness(value: int | None) -> int:
     return 0xFF if value is None else _integer(value, 0, 100, "brightness_percent")
 
 
+def _temperature_value(
+    *, temperature_percent: int | Unset = _UNSET,
+    temperature_kelvin: int | Unset = _UNSET,
+    temperature_mired: int | Unset = _UNSET,
+    temperature_range_kelvin: tuple[int, int] | None = None,
+) -> int | None:
+    if sum(v is not _UNSET for v in (temperature_percent, temperature_kelvin, temperature_mired)) > 1:
+        raise ValueError("supply only one temperature format")
+    if temperature_range_kelvin is not None and temperature_percent is _UNSET:
+        raise ValueError("temperature_range_kelvin requires temperature_percent")
+    if temperature_percent is not _UNSET:
+        return _mired_from_percent(
+            temperature_percent, temperature_range_kelvin,
+            error_message="temperature_percent must be an integer in 0..100",
+        )
+    if temperature_kelvin is not _UNSET:
+        return mired_from_kelvin(temperature_kelvin)
+    if temperature_mired is not _UNSET:
+        return _integer(temperature_mired, MIN_MIREDS, MAX_MIREDS, "temperature_mired")
+    return None
+
+
+def _routine_hsv_to_native(hue: float, saturation: float) -> tuple[int, int]:
+    if not math.isfinite(hue) or not 0 <= hue <= 360:
+        raise ValueError("hue must be finite in 0..360 degrees")
+    if not math.isfinite(saturation) or not 0 <= saturation <= 1:
+        raise ValueError("saturation must be finite in 0..1")
+    return (math.floor(_f32(_f32(_f32(hue) * 254.0) / 360.0) + 0.5),
+            math.floor(_f32(_f32(saturation) * 254.0) + 0.5))
+
+
+def _edit_light_fields(raw: bytes, *,
+    power_on: bool | Unset = _UNSET,
+    brightness_percent: int | None | Unset = _UNSET,
+    temperature_kelvin: int | Unset = _UNSET,
+    temperature_mired: int | Unset = _UNSET,
+    temperature_percent: int | Unset = _UNSET,
+    temperature_range_kelvin: tuple[int, int] | None = None,
+    rgb: tuple[int, int, int] | Unset = _UNSET,
+    hs: tuple[float, float] | Unset = _UNSET,
+    candle_enabled: bool | Unset = _UNSET,
+    light_fields: bytes | Unset = _UNSET,
+    power_cut: bool = False,
+) -> bytes:
+    """Edit known fields only, using the selected scene or routine codec."""
+    if light_fields is not _UNSET:
+        if not isinstance(light_fields, (bytes, bytearray)) or len(light_fields) != 4:
+            raise ValueError("routine light fields must contain exactly four bytes")
+        if any(v is not _UNSET for v in (power_on, brightness_percent, temperature_kelvin,
+                temperature_mired, temperature_percent, rgb, hs, candle_enabled)) or temperature_range_kelvin is not None:
+            raise ValueError("raw light_fields cannot be combined with light edits")
+        return bytes(light_fields)
+    temperature = _temperature_value(
+        temperature_percent=temperature_percent, temperature_kelvin=temperature_kelvin,
+        temperature_mired=temperature_mired, temperature_range_kelvin=temperature_range_kelvin,
+    )
+    if sum((temperature is not None, rgb is not _UNSET, hs is not _UNSET)) > 1:
+        raise ValueError("supply only one color or temperature format")
+    data = bytearray(raw)
+    if power_on is not _UNSET:
+        data[0] = (data[0] & ~1) | _flag(power_on, "power_on")
+    if candle_enabled is not _UNSET:
+        data[0] = (data[0] & ~16) | (_flag(candle_enabled, "candle_enabled") << 4)
+    if brightness_percent is not _UNSET:
+        if power_cut and brightness_percent is None:
+            raise ValueError("scene brightness must be an integer in 0..100")
+        data[1] = _routine_brightness(brightness_percent)
+    if temperature is not None:
+        data[0] &= ~6
+        data[2:4] = temperature.to_bytes(2, "little")
+    else:
+        color = None
+        if rgb is not _UNSET:
+            color = _rgb_to_hsv(*rgb)
+        elif hs is not _UNSET:
+            hue, saturation = hs
+            color = (hue, saturation / 100)
+        if color is not None:
+            data[0] = (data[0] & ~6) | 2
+            encoder = hsv_to_native if power_cut else _routine_hsv_to_native
+            data[2:4] = bytes(encoder(*color))
+    return bytes(data)
+
+
 def routine_white_settings(
     brightness_percent: int | None,
-    temperature_percent: int,
+    temperature_percent: int | Unset = _UNSET,
     *,
+    temperature_kelvin: int | Unset = _UNSET,
+    temperature_mired: int | Unset = _UNSET,
+    temperature_range_kelvin: tuple[int, int] | None = None,
     power_on: bool,
     candle_enabled: bool = False,
 ) -> bytes:
     """Build four routine bytes as APK i9.r.c/i9.p.c, without I/O.
 
-    Temperature 0..100 maps to 153..454 mired (warmth increases).
-    Brightness None encodes the APK's FF sentinel; its firmware effect is
-    not inferred. These are stored routine fields, not immediate commands.
+    Supply exactly one temperature format: Kelvin, mired, or an integer
+    percentage (0..100, increasing warmth). Percent uses 153..454 mired
+    unless temperature_range_kelvin=(warmest, coldest) is supplied.
+    The optional range applies only to percentage input; no model lookup.
+    Brightness None encodes the special value FF, not a numeric brightness.
+    These are stored routine fields, not immediate commands.
     """
-    flags = _routine_flags(power_on, candle_enabled)
-    brightness = _routine_brightness(brightness_percent)
-    _integer(temperature_percent, 0, 100, "temperature_percent")
-    mired = percentage_to_value(temperature_percent, 153, 454)
-    return bytes((flags, brightness)) + mired.to_bytes(2, "little")
+    if all(v is _UNSET for v in (temperature_percent, temperature_kelvin, temperature_mired)):
+        raise ValueError("one temperature format is required")
+    return _edit_light_fields(bytes(4), power_on=power_on, candle_enabled=candle_enabled,
+        brightness_percent=brightness_percent, temperature_percent=temperature_percent,
+        temperature_kelvin=temperature_kelvin, temperature_mired=temperature_mired,
+        temperature_range_kelvin=temperature_range_kelvin)
 
 
 def routine_color_settings(
@@ -58,16 +146,19 @@ def routine_color_settings(
     """Build APK routine RGB fields, using Math.round rather than truncation.
 
     Android HSV value is discarded; brightness is supplied separately.
-    Brightness None encodes FF, without asserting its firmware meaning.
+    Brightness None encodes the special value FF, not a numeric brightness.
     """
-    from .lighting import _rgb_to_hsv
+    return _edit_light_fields(bytes(4), power_on=power_on, candle_enabled=candle_enabled,
+                              brightness_percent=brightness_percent, rgb=(red, green, blue))
 
-    flags = _routine_flags(power_on, candle_enabled) | 0x02
-    brightness = _routine_brightness(brightness_percent)
-    hue, saturation = _rgb_to_hsv(red, green, blue)
-    native_hue = math.floor(_f32(_f32(hue * 254.0) / 360.0) + 0.5)
-    native_saturation = math.floor(_f32(saturation * 254.0) + 0.5)
-    return bytes((flags, brightness, native_hue, native_saturation))
+
+def routine_hs_settings(
+    brightness_percent: int | None, hue_degrees: float, saturation_percent: float,
+    *, power_on: bool, candle_enabled: bool = False,
+) -> bytes:
+    """Build stored HS fields (routine rounding, not immediate truncation)."""
+    return _edit_light_fields(bytes(4), power_on=power_on, candle_enabled=candle_enabled,
+                              brightness_percent=brightness_percent, hs=(hue_degrees, saturation_percent))
 
 
 @dataclass(frozen=True)
@@ -93,6 +184,33 @@ class LightSettings:
     unknown_flag_bits: int
     raw_bytes: bytes
 
+    @property
+    def temperature_kelvin(self) -> int | None:
+        return _kelvin_from_mired(self.temperature_mired)
+
+    @property
+    def temperature_percent(self) -> int | None:
+        """Warmth on the original AwoX scale."""
+        return self.get_temperature_percent()
+
+    def get_temperature_percent(
+        self, *, temperature_range_kelvin: tuple[int, int] | None = None,
+    ) -> int | None:
+        """Rounded warmth on the chosen scale; None if no known white value."""
+        if self.temperature_mired is None:
+            return None
+        return percent_from_mired(self.temperature_mired, temperature_range_kelvin=temperature_range_kelvin)
+
+    @property
+    def hs(self) -> tuple[float, float] | None:
+        if self.hue_native is None or self.saturation_native is None:
+            return None
+        return _hs_from_native(self.hue_native, self.saturation_native)
+
+    @property
+    def rgb(self) -> tuple[int, int, int] | None:
+        return _rgb_from_hs(self.hs)
+
 
 def decode_light_settings(raw: bytes | bytearray) -> LightSettings:
     """Decode exactly four unencrypted light-configuration bytes.
@@ -105,8 +223,6 @@ def decode_light_settings(raw: bytes | bytearray) -> LightSettings:
     if len(raw) != 4:
         raise ValueError("light settings must have exactly four bytes")
     data = bytes(raw)
-    if len(data) != 4:
-        raise ValueError("light settings must have exactly four bytes")
 
     flags, brightness, c2, c3 = data
     code = (flags >> 1) & 0x03
@@ -124,7 +240,7 @@ def decode_light_settings(raw: bytes | bytearray) -> LightSettings:
         candle_enabled=bool(flags & 0x10),
         brightness_percent=brightness_percent,
         temperature_mired=(
-            temperature if mode == "white" and 153 <= temperature <= 454 else None
+            temperature if mode == "white" and MIN_MIREDS <= temperature <= MAX_MIREDS else None
         ),
         hue_native=c2 if mode == "color" and c2 <= 254 else None,
         saturation_native=c3 if mode == "color" and c3 <= 254 else None,

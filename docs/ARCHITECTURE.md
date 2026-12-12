@@ -73,7 +73,8 @@ Receipt observation is armed at the actual write boundary. Waiting is explicit
 and does not lock unrelated writes. Overlapping pending observation windows (including wildcard selectors and
 0x80/0x82) are rejected locally; one notification completes at most one
 receipt. Deadline checks use the receive timestamp even when timer callbacks are
-late. A schedule pair also checks that timestamp against its shared deadline. Raw send-only writes remain possible, but cannot create causal
+late. Each ordinary reply window starts after its GATT write (default 15 seconds),
+including each part of a schedule pair. Raw send-only writes remain possible, but cannot create causal
 guarantees absent an on-air transaction identifier.
 
 The application owns target selection, delays, retries and optional raw response

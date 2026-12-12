@@ -129,6 +129,18 @@ class LightingCodecTests(unittest.TestCase):
                     lighting.dual_zone_color_native(0x1234, zone, hue, saturation).plaintext,
                 )
 
+    def test_legacy_temperature_clamping_and_strict_percent_conversion(self):
+        from awox import lighting
+
+        for percent, boundary in ((-10, 0), (110, 100)):
+            with self.subTest(percent=percent):
+                self.assertEqual(
+                    lighting.set(0x1234, "white_temperature", percent).plaintext,
+                    lighting.set(0x1234, "white_temperature", boundary).plaintext,
+                )
+                with self.assertRaisesRegex(ValueError, r"^percent must be 0\.\.100$"):
+                    lighting.mired_from_percent(percent)
+
     def test_dual_zone_errors_preserve_validation_order_and_messages(self):
         from awox import lighting
 

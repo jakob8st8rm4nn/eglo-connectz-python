@@ -44,8 +44,8 @@ class WriteCompletenessTests(unittest.TestCase):
 
     def test_pairs_require_the_exact_start_and_end_routines(self):
         for name, expected in (('nightlight', (5, 6)), ('dawn_simulator', (7, 8))):
-            for first in (2, 3, 5, 6, 7, 8):
-                for last in (2, 3, 5, 6, 7, 8):
+            for first in (2, 3, 4, 5, 6, 7, 8):
+                for last in (2, 3, 4, 5, 6, 7, 8):
                     with self.subTest(name=name, first=first, last=last):
                         start = parse_schedule_set(reply(code=153, routine=first))
                         end = parse_schedule_set(reply(code=0, routine=last))
@@ -53,7 +53,7 @@ class WriteCompletenessTests(unittest.TestCase):
 
     def test_single_routines_still_require_one_positive_response(self):
         for name, expected in (('timer', 2), ('program', 3)):
-            for routine in (2, 3, 5, 6, 7, 8):
+            for routine in (2, 3, 4, 5, 6, 7, 8):
                 for code in (0, 153, 148):
                     with self.subTest(name=name, routine=routine, code=code):
                         response = parse_schedule_set(reply(code=code, routine=routine))
@@ -93,15 +93,15 @@ class CodecTest(unittest.TestCase):
     def test_enable_changes_only_one_bit(self):
         p = from_capture(NIGHT_START)
         self.assertFalse(p.enabled)
-        enabled = p.with_enabled(True)
+        enabled = p.with_changes(enabled=True)
         self.assertTrue(enabled.enabled)
         self.assertEqual(enabled.settings[0], p.settings[0] | 128)
         self.assertEqual(enabled.settings[1:], p.settings[1:])
-        self.assertEqual(enabled.with_enabled(False), p)
+        self.assertEqual(enabled.with_changes(enabled=False), p)
 
     def test_clock_changes_only_apk_hour_minute_fields(self):
         p = from_capture(DAWN_END)
-        changed = p.with_clock_time(13, 45)
+        changed = p.with_changes(clock_time=(13, 45))
         self.assertEqual(changed.settings[1], p.settings[1] & 3 | 45 << 2)
         self.assertEqual(changed.settings[2], p.settings[2] & 224 | 13)
         self.assertEqual(changed.settings[:1] + changed.settings[3:], p.settings[:1] + p.settings[3:])
@@ -111,32 +111,32 @@ class CodecTest(unittest.TestCase):
         x = bytearray(p.settings)
         x[1] &= 252
         with self.assertRaises(ValueError):
-            ScheduleWritePart(bytes(x)).with_clock_time(12, 0)
+            ScheduleWritePart(bytes(x)).with_changes(clock_time=(12, 0))
 
     def test_weekday_and_repeat_only_update_byte_three(self):
         p = from_capture(DAWN_START)
-        changed = p.with_weekdays(127, False)
+        changed = p.with_changes(weekdays_mask=127, repeat=False)
         self.assertEqual(changed.settings[3], 127)
         self.assertEqual(changed.settings[:3] + changed.settings[4:], p.settings[:3] + p.settings[4:])
-        self.assertEqual(changed.with_weekdays(0, True).settings[3], 128)
+        self.assertEqual(changed.with_changes(weekdays_mask=0, repeat=True).settings[3], 128)
 
     def test_input_validation(self):
         for val in (b'', b'\x05' * 9, b'\x05' * 11, 'x' * 10, None):
             with self.subTest(val=val), self.assertRaises(ValueError):
                 ScheduleWritePart(val)
-        for rid in (0, 4, 9, 127):
+        for rid in (0, 1, 9, 127):
             with self.subTest(rid=rid), self.assertRaises(ValueError):
                 ScheduleWritePart(bytes((rid,)) + bytes(9))
         p = from_capture(NIGHT_START)
         for val in (1, 0, None, 'yes'):
             with self.subTest(enabled=val), self.assertRaises(TypeError):
-                p.with_enabled(val)
+                p.with_changes(enabled=val)
         for time in ((24, 0), (-1, 2), (12, 60), (True, 5)):
             with self.subTest(time=time), self.assertRaises(ValueError):
-                p.with_clock_time(*time)
+                p.with_changes(clock_time=time)
         for mask, repeat in ((128, True), (-1, True), (True, False), (3, 1)):
             with self.subTest(mask=mask, repeat=repeat), self.assertRaises((TypeError, ValueError)):
-                p.with_weekdays(mask, repeat)
+                p.with_changes(weekdays_mask=mask, repeat=repeat)
         with self.assertRaises(TypeError):
             ExtendedCommandBuilder(A).schedule_set(b'\x00' * 10)
 
@@ -164,7 +164,7 @@ class CodecTest(unittest.TestCase):
         self.assertEqual(parse_schedule_set(reply(action=106)).action, 106)
 
     def test_parse_rejects_unrelated_responses(self):
-        for raw in (b'', b'3', b'5' + reply()[1:], reply(routine=4), b'3a\xd3\x99\x00'):
+        for raw in (b'', b'3', b'5' + reply()[1:], reply(routine=9), b'3a\xd3\x99\x00'):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 parse_schedule_set(raw)
 

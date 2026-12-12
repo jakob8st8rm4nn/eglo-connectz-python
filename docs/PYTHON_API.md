@@ -1,5 +1,17 @@
 # Python API and response windows
 
+## Contents
+
+- [Session and targets](#session-and-targets)
+- [Bluetooth transports](#bluetooth-transports)
+- [Command naming](#command-naming)
+- [Lighting values](#lighting-values)
+- [Model metadata](#model-metadata)
+- [Status queries](#status-queries)
+- [Device request results](#uniform-results-for-device-requests)
+- [Response tracking](#explicit-response-tracking)
+- [Configuration editing](#immutable-configuration-editing)
+
 ## Session and targets
 
 `AwoXMeshSession(transport_factory, credentials, devices=None, ...)` performs no
@@ -92,7 +104,7 @@ It checks the address only and performs no Bluetooth I/O.
 | Prefix | Meaning |
 | --- | --- |
 | `set_...` | Change a device setting. Whether it waits for a device reply depends on the method. |
-| `write_...` | Send a setting change and return after the GATT write. Available for groups, power-cut mode, presence and time with timezone. |
+| `write_...` | Send a setting change and return after the GATT write. Available for groups, power-cut mode, timer, program, presence and time with timezone. |
 | `read_...` | Request a device value. The return contract describes how a missing or invalid reply is represented. |
 | `get_...` | Return an available cached value without a Bluetooth request. |
 
@@ -106,19 +118,51 @@ Brightness percentages map 0–100% to protocol values 2–254. Raw brightness
 accepts 1–255 for regular and Dual-Zone commands. `set_hs()` and
 `set_dual_zone_hs()` take hue in degrees from 0 through 360 inclusive and
 saturation in percent from 0 to 100. A 360° input encodes as raw hue 254.
+Use `awox.hs_to_native(hue_degrees, saturation_percent)` to compute the
+same raw pair as the immediate `set_hs()` and `set_dual_zone_hs()` commands.
+
 The `*_hs_raw()` methods take raw hue 0–254 and saturation 0–255. White temperature accepts 153–454 mired. The Kelvin setters encode 2200 K as 454 mired.
 The `*_color_temperature_kelvin()` methods convert Kelvin to mired.
+The `*_color_temperature_percent()` methods take an integer warmth percentage
+from 0 (cold) to 100 (warm), using 153–454 mired by default. Optionally pass
+`temperature_range_kelvin=(warmest_kelvin, coldest_kelvin)` to use a different
+range within the protocol limits, for example `(2700, 6500)`. No model lookup
+or automatic device-specific clamping occurs. See [Temperature and color
+conversion](#temperature-and-color-conversion) for the corresponding stored
+configuration inputs and inverse conversion.
 
-For ordinary lighting methods with a `transition` parameter, use an integer
+The typed percentage setters reject out-of-range values. The legacy low-level
+`awox.lighting.set(destination, "white_temperature", value)` and brightness
+property encoders retain their original APK clamping behavior for integer
+inputs outside 0–100; use the typed methods for strict validation.
+
+For ordinary lighting methods with a `transition_ms` parameter, use an integer
 multiple of 100 ms from 0 to 6,553,500 ms. The default is 200 ms. Zero requests
 an immediate change. The upper limit is the frame field's capacity. Actual
-fade timing depends on the device.
+transition timing depends on the device. `set_power()` has no transition parameter.
 
 Each ordinary lighting setter sends its own command. An application that
 requires a separate power command or spacing between writes supplies those
 steps explicitly.
 
 ## Model metadata
+
+`lookup_model(name)` returns an `AwoXModel` for a registered name, or `None`.
+Use the model object to read its metadata together:
+
+- `properties` returns the app descriptor tuple, preserving order and duplicates.
+- `is_dual_zone` indicates that the descriptor defines Dual Zone controls.
+- `zone_properties(zone)` returns the app controls for zone 0 or 1, or `None`.
+- `fixed_white_picker_percent` returns the app picker coordinate when defined, or `None`.
+
+These attributes describe the app descriptor. Device support and library
+implementation depend on the specific function. `lookup_model_properties(name)`
+returns the same descriptor tuple as `model.properties` for a registered model,
+or `None` if the name is unknown. Use
+`lookup_models_by_code(record.model_lookup_code)` to get all matching
+`AwoXModel` entries from an advertisement, including aliases. It returns an
+empty tuple for an unknown or invalid code. `registered_model_code(name)`
+returns the raw two-byte descriptor code for a registered name, or `None`.
 
 `AwoXModel.color_temperature_range_kelvin` returns `(min_kelvin, max_kelvin)`
 for adjustable white. Models with a documented range specific to their model
@@ -199,39 +243,91 @@ The status provides these computed properties:
 | `brightness_percent` | Integer 0–100 using the APK's clamped 2–254 conversion. |
 | `color_temperature_mired` | The same reported or derived value as `white_temperature_mired`. |
 | `color_temperature_kelvin` | The available white temperature, rounded to integer Kelvin. |
+| `color_temperature_percent` | Derived integer warmth on the original 153–454 mired scale, or `None` if unavailable or outside that range. |
+| `get_color_temperature_percent(temperature_range_kelvin=…)` | Same interpretation on an optional custom Kelvin scale. |
 | `hs` | Hue in degrees (0 up to 360) and saturation in percent (0–100). |
 | `rgb` | Three RGB values (0–255), calculated at full HSV value. Use the separate brightness field for dimming. |
 
 Unavailable color or white-temperature values return `None`. These properties
 are computed from the status already received.
 
+## Uniform results for device requests
+
+All ordinary response-waiting `read_...` and confirmed `set_...` methods
+on `AwoXMeshSession` and `Lamp` return `awox.Result[T]`. Check the operation
+with `result.success`, then use `result.response` for the original typed
+payload and diagnostics:
+
+```python
+result = await lamp.read_power_cut_mode()
+if result.success:
+    assert result.response is not None
+    print(result.response.mode)
+
+result = await lamp.set_power_cut_mode("previous")
+if not result.success:
+    print("Not positively acknowledged:", result.response)
+```
+
+A negative or unknown ACK, an explicit read error, a missing reply or an
+incomplete multi-part response has `success=False`. A successful read may
+contain zero, an empty group list, disabled settings, or an unknown but
+validly decoded mode. When no reply arrives, `response` is usually `None`.
+Confirmed schedule writes still return a `ScheduleWriteResult` in
+`response` even if no ACK arrives. Its ACK fields can be `None`, and
+`end_sent` records whether the second write was sent. A partial read or write
+preserves any decoded parts. Domain properties such as `valid`, `complete`
+and `status_code` retain their meaning on the payload.
+
+Use `result.success` to check the outcome and `result.response is not None`
+to check for a decoded payload or schedule write details.
+`bool(result)` reflects `success`. When using a static type checker, narrow
+`response` before accessing it, and narrow the optional `end` for paired
+schedules. Validation errors, transport failures and cancellation propagate.
+
+An ACK without a transaction ID can match a later request with the same
+opcode, address and routine if the earlier ACK arrives in the later request's
+reply window. After a timeout, use readback to check the stored setting where
+a read operation is available.
+
 ## ACK-waiting convenience methods
 
-`set_mesh_groups(..., timeout=5)` returns `MeshGroupSetResponse | None`.
+`set_mesh_groups(..., timeout=15)` returns `Result[MeshGroupSetResponse]`.
 For the explicit factory ID 0 / FFFF ACK exception, see [Provisioning](PROVISIONING.md#explicit-single-steps).
-`set_power_cut_mode(..., timeout=5)` returns `PowerCutSetResponse | None`.
-`set_presence_simulator(..., timeout=15)` returns `PresenceSetResponse | None`.
-None means no matching device reply within the observation window, not success.
-A nonzero status code may indicate a negative device response. No implicit
-readback, retry, rollback or acknowledgement for other group members occurs.
+`set_power_cut_mode(..., timeout=15)` returns `Result[PowerCutSetResponse]`.
+`set_presence_simulator(..., timeout=15)` returns `Result[PresenceSetResponse]`.
+A positive ACK is not proof of persistence. No implicit readback, retry,
+rollback or acknowledgement for other group members occurs.
+
+`write_timer()` and `write_program()` each send one 0x33 record and return
+after the GATT write. A timer uses routine 2. `read_program()`,
+`set_program()` and `write_program()` accept `slot=1` (routine 3, the default)
+or `slot=2` (routine 4). When writing, the settings must match the selected
+slot. Use `ScheduleWritePart.clock(4, ...)` to build new settings for slot 2,
+or `ScheduleWritePart.from_read(result.response.start)` after a successful
+read of that slot. Program results expose the requested `slot`.
 
 `set_timer()` and `set_program()` each send one 0x33 record and return
-`ScheduleWriteResult`. `set_nightlight()` and `set_dawn_simulator()` handle the
+`Result[ScheduleWriteResult]`. `set_nightlight()` and `set_dawn_simulator()` handle the
 APK's two-part sequence and normalize the outgoing part markers (0x10, 0x11).
 **The second part is transmitted only after a 0x99 response to the first**.
 `read_nightlight()` and `read_dawn_simulator()` read a valid first part before
 asking for the second; a missing part is not interpreted as an empty setting.
-Paired operations share one deadline starting after acquisition of the
-per-device schedule lock. Both parts must start their GATT write and receive any reply before that
-deadline. A write already in progress retains its own transport time limit.
-For paired writes, `end_sent` indicates that the second GATT write completed,
+All ordinary reply/ACK methods default to 15 seconds. Each schedule part has
+its own reply window starting after its GATT write completes; replies received
+during the write are also captured. Waiting for locks or GATT completion does
+not consume that window. The per-device schedule lock still spans the full
+operation. A two-part operation may therefore wait up to 30 seconds for replies
+by default, in addition to queue and transport time. Transport and provisioning
+timeouts are separate and unchanged.
+For paired writes, `result.response.end_sent` indicates that the second GATT write completed,
 even if its device reply was absent. `set_schedule_part()` exposes a single write for
 callers who explicitly own their own flow.
 
 `set_time()` performs a 0x30 write without an ACK wait.
 `write_time_with_timezone()` sends 0x29 and returns after the GATT write.
-`set_time_with_timezone(..., timeout=5)` waits for a 0x29 status and returns
-`Time29Ack | None`. The reply timeout must be greater than zero and at most
+`set_time_with_timezone(..., timeout=15)` waits for a 0x29 status and returns
+`Result[Time29Ack]`. The reply timeout must be greater than zero and at most
 60 seconds. The GATT watchdog and time spent waiting for the write lock are
 separate. [Example 20](../examples/app_20_sync_time_with_timezone.py)
 runs `set_time_with_timezone()` as a task and starts `set_time()` about 250 ms
@@ -241,6 +337,9 @@ It checks the wire format before connecting and refreshes the timestamp and
 UTC offset after login. Supply a valid POSIX rule for the local timezone. The
 builder checks only the encoded format and length of the rule.
 For caller-built frames, `send_and_track_reply()` exposes a `Receipt` directly.
+Use `awox.parse_time29_ack(notification)` to decode a 0x29 notification from
+a receipt or notification callback. It returns `Time29Ack` and raises
+`ValueError` for another opcode or a payload shorter than three bytes.
 The 0x29 reply has no transaction identifier.
 
 ## Provisioning timeout
@@ -305,7 +404,7 @@ the unchanged payload bytes. `kind` is `raw` for general messages and
 0x37 message is visible to raw listeners rather than silently filtered.
 
 `read_...` and confirmation-waiting `set_...` operations use their own
-validated family parsers and return documented domain results or `None`.
+validated family parsers and return `Result` wrapping the documented domain response.
 The separate, explicitly named `awox.session.decode_apk_notification` exists
 for inspecting APK reference response classifications; it is **not** used by
 the live callback or as a second live decoder. For the raw receive envelope
@@ -315,12 +414,12 @@ use `awox.frames.decode_notification`.
 ## Observable contracts for public convenience operations
 
 The table describes the implemented operations. “None” in the Tracked reply column means the operation returns after the
-transport write. `None` in the Return column may also indicate a timeout
-for a method that waits for a reply. BLE errors propagate.
+transport write. Ordinary reply-waiting methods always return `Result[T]`, even on timeout.
+BLE errors propagate.
 Methods on `lamp` use its mesh ID; Session-level methods take a destination
 where shown. No command is retried automatically.
 
-| Method | Writes / steps | Tracked reply | Return if observed / absent |
+| Method | Writes / steps | Tracked reply | Return value |
 | --- | --- | --- | --- |
 | `set_power()` | One control power write | None | `None` after write |
 | `set_brightness_percent()` | One brightness write; percent conversion | None | `None` after write |
@@ -329,6 +428,7 @@ where shown. No command is retried automatically.
 | `set_hs()` | One color write; hue in degrees and saturation in percent | None | `None` after write |
 | `set_hs_raw()` | One native color write | None | `None` after write |
 | `set_color_temperature_kelvin()` | Kelvin conversion and one white write | None | `None` after write |
+| `set_color_temperature_percent()` | Percent-to-mired conversion with optional Kelvin range, one white write | None | `None` after write |
 | `set_color_temperature_mired()` | One native mired white write | None | `None` after write |
 | `set_candle_mode()` | One effect write | None | `None` after write |
 | `set_color_cycle()` | One effect write | None | `None` after write |
@@ -340,22 +440,25 @@ where shown. No command is retried automatically.
 | `set_dual_zone_hs()` | One 0x52-based zone color write; hue in degrees and saturation in percent | None | `None` after write |
 | `set_dual_zone_hs_raw()` | One 0x52-based zone native color write | None | `None` after write |
 | `set_dual_zone_color_temperature_kelvin()` | Kelvin converted to mired, one zone write | None | `None` after write |
+| `set_dual_zone_color_temperature_percent()` | Percent-to-mired conversion, one zone write | None | `None` after write |
 | `set_dual_zone_color_temperature_mired()` | One zone mired write | None | `None` after write |
-| `set_mesh_groups()` | One 0x0C group write | Addressed 0x0C | `MeshGroupSetResponse` / `None` on timeout |
+| `set_mesh_groups()` | One 0x0C group write | Addressed 0x0C | `Result[MeshGroupSetResponse]` |
 | `write_mesh_groups()` | One 0x0C group write | None | `None` after write |
-| `set_power_cut_mode()` | One 0x42 mode write | Addressed 0x42 | `PowerCutSetResponse` / `None` on timeout |
+| `set_power_cut_mode()` | One 0x42 mode write | Addressed 0x42 | `Result[PowerCutSetResponse]` |
 | `write_power_cut_mode()` | One 0x42 mode write | None | `None` after write |
-| `set_timer()` | One 0x33, routine 2 | 0x33/routine 2 | `ScheduleWriteResult`; missing ACK in its fields |
-| `set_program()` | One 0x33, routine 3 | 0x33/routine 3 | `ScheduleWriteResult`; missing ACK in its fields |
-| `set_nightlight()` | 0x33 routine 5; routine 6 only after 0x99 | 0x33 per sent part | `ScheduleWriteResult`; reports unsent/unanswered part |
-| `set_dawn_simulator()` | 0x33 routine 7; routine 8 only after 0x99 | 0x33 per sent part | `ScheduleWriteResult`; reports unsent/unanswered part |
+| `write_timer()` | One 0x33, routine 2 | None | `None` after write |
+| `write_program()` | One 0x33, routine 3 or 4 | None | `None` after write |
+| `set_timer()` | One 0x33, routine 2 | 0x33/routine 2 | `Result[ScheduleWriteResult]`; missing ACK in response fields |
+| `set_program()` | One 0x33, routine 3 or 4 | 0x33/matching program routine | `Result[ScheduleWriteResult]`; missing ACK in response fields |
+| `set_nightlight()` | 0x33 routine 5; routine 6 only after 0x99 | 0x33 per sent part | `Result[ScheduleWriteResult]`; reports unsent/unanswered part |
+| `set_dawn_simulator()` | 0x33 routine 7; routine 8 only after 0x99 | 0x33 per sent part | `Result[ScheduleWriteResult]`; reports unsent/unanswered part |
 | `set_schedule_part()` | One 0x33 routine write | None | `None` after write; caller decides follow-up |
-| `set_presence_simulator()` | One 0x3B config write | Addressed 0x3B, routine 1 | `PresenceSetResponse` / `None` on timeout |
+| `set_presence_simulator()` | One 0x3B config write | Addressed 0x3B, routine 1 | `Result[PresenceSetResponse]` |
 | `write_presence_simulator()` | One 0x3B config write | None | `None` after write |
 | `set_pir_settings()` | One unaddressed 0x11 config write | None | `None` after write |
 | `set_quiet_mode()` | One 0x40 write. When enabling, `parameter` is the duration in seconds. | None (0x40 notifications are not matched to individual writes) | `None` after write |
 | `set_time()` | One 0x30 clock write | None | `None` after write |
-| `set_time_with_timezone()` | One 0x29 time-rule write | 0x29 | `Time29Ack` / `None` on timeout |
+| `set_time_with_timezone()` | One 0x29 time-rule write | 0x29 | `Result[Time29Ack]` |
 | `write_time_with_timezone()` | One 0x29 time-rule write | None | `None` after write |
 | `set_mesh_credentials()` | Pair04/05 credential writes | None. Use `read_pair_response()` to check Pair07 | `None` after writes |
 | `set_network_parameters()` | One 0x03 network-parameter write | None | `None` after write |
@@ -363,15 +466,15 @@ where shown. No command is retried automatically.
 | `provision()` | Optional 0x0C write, Pair04/05, Pair07 check, conditional 0x03/0x04, 0x83 observation | Pair07 read and 0x83; no mandatory 0x0C ACK | `ProvisioningResult(completed, mesh_id)`; missing 0x83 gives `completed=False`; invalid Pair07 raises; 0xA0 skips 0x03/0x04 |
 | `remove_from_mesh()` | One removal frame | None | `None` after write; removal not independently verified |
 | `request_status()` | One 0x0A query | None | `None` after write; use cache/callback for observation |
-| `read_status()` | One 0x0A query | 0x80 or 0x82 matching registered identity | `LampStatus` / `None` on timeout |
-| `read_mesh_groups()` | One 0x08 query | Addressed 0x08 | `MeshGroupMembership` / `None` on timeout |
-| `read_power_cut_mode()` | One 0x43 query | Addressed 0x43 | `PowerCutConfiguration` / `None` on timeout |
-| `read_timer()` / `read_program()` | One 0x35 request each (routine 2 / 3) | 0x35 matching routine | `ScheduleRead` / `None` on timeout |
-| `read_nightlight()` / `read_dawn_simulator()` | 0x35 start; end only when first reply valid | 0x35 matching each routine | `ScheduleRead` (end may be absent) / `None` when first absent |
-| `read_schedule_part()` | One 0x35 routine query | Addressed 0x35 matching routine | `SchedulePart` / `None` on timeout |
-| `read_presence_simulator()` | One 0x3C routine 1 query | Addressed 0x3C matching routine | `PresenceRead` / `None` on timeout |
-| `read_pir_settings()` | One 0x12 query | Unaddressed 0x12 | `PirSettings` / `None` on timeout |
-| `read_pir_luminosity_raw()` | One 0x13 query | Unaddressed 0x13 | raw byte / `None` on timeout (not lux) |
+| `read_status()` | One 0x0A query | 0x80 or 0x82 matching registered identity | `Result[LampStatus]` |
+| `read_mesh_groups()` | One 0x08 query | Addressed 0x08 | `Result[MeshGroupMembership]` |
+| `read_power_cut_mode()` | One 0x43 query | Addressed 0x43 | `Result[PowerCutConfiguration]` |
+| `read_timer()` / `read_program()` | One 0x35 request each (routine 2 / selected program routine 3 or 4) | 0x35 matching routine | `Result[ScheduleRead]` |
+| `read_nightlight()` / `read_dawn_simulator()` | 0x35 start; end only when first reply valid | 0x35 matching each routine | `Result[ScheduleRead]`; partial response retained |
+| `read_schedule_part()` | One 0x35 routine query | Addressed 0x35 matching routine | `Result[SchedulePart]` |
+| `read_presence_simulator()` | One 0x3C routine 1 query | Addressed 0x3C matching routine | `Result[PresenceRead]` |
+| `read_pir_settings()` | One 0x12 query | Unaddressed 0x12 | `Result[PirSettings]` |
+| `read_pir_luminosity_raw()` | One 0x13 query | Unaddressed 0x13 | `Result[int]` (raw byte, not lux) |
 | `read_pair_response()` | One Pair1914 characteristic read | GATT read, not a notification | Raw `bytes`; GATT failure propagates |
 
 Use a direct connection to the target lamp when reading its group list for a
@@ -379,9 +482,15 @@ backup or a subsequent write. A query relayed over Mesh can return an empty
 list even when the target has stored groups. Example 29 reads directly before
 writing the list back.
 
-For reply-tracking methods, `timeout` constrains the local observation window.
-Schedule pair methods share a total deadline; the per-frame transport/GATT
-watchdogs are separate. The `0xA0` provisioning branch reports no conventional
+For ordinary reply-tracking methods, `timeout` must be positive and finite;
+the default is 15 seconds. The observation window starts after the GATT write
+completes, with earlier replies during the write also captured. The four
+confirmed schedule setters (`set_timer`, `set_program`, `set_nightlight`,
+`set_dawn_simulator`) accept at most 120 seconds per part, and
+`set_time_with_timezone` accepts at most 60 seconds. Other ordinary
+reply-tracking methods do not impose an additional fixed upper bound.
+Schedule pair methods use one full observation window per part; the per-frame
+transport/GATT watchdogs are separate. The `0xA0` provisioning branch reports no conventional
 `0x83` completion and closes the direct session. A missing or negative optional
 0x0C reply does not gate the high-level provisioning steps. Caller-controlled
 wizard timing is demonstrated in Example 26 rather than enforced by the API.
@@ -403,3 +512,142 @@ write. Cancellation remains cancellation. One GATT link serializes its actual
 writes, but replies may be addressed ambiguously. A successful write confirms
 the GATT operation. To check a setting on the device, read it back when the
 corresponding read operation is available.
+
+
+## Immutable configuration editing
+
+`ScheduleWritePart` and `PresenceWritePart` remain immutable byte-backed values.
+The individual `with_*` methods are replaced by `with_changes`, with explicit
+keyword-only parameters. Omitted fields and unrelated bits remain unchanged.
+No I/O occurs until a separate write call. Use `from_read` for existing records;
+`timer`, `clock`, and `create` remain available for new records.
+
+```python
+settings = settings.with_changes(enabled=True, brightness_percent=50,
+                                 temperature_kelvin=2700)
+result = await lamp.set_timer(settings)
+```
+
+| Parameter | Schedule | Presence | Meaning |
+| --- | --- | --- | --- |
+| `enabled` | yes | yes | Enable bit |
+| `weekdays_mask`, `repeat` | yes | yes | Seven day bits, Sunday first; independent repeat bit |
+| `clock_time` | clock routines | no | `(hour, minute)` |
+| `duration_minutes` | timer only | no | 1–1439 |
+| `transition_minutes` | yes | no | Integer 0–63 minutes; 0 requests no transition |
+| `never_off` | end routines 6/8 only | no | True writes the 31:63 marker and disables the end; False with a valid `clock_time` exits never-off mode |
+| `random_enabled` | no | yes | Random bit |
+| `slot_changes` | no | yes | Mapping of slot index 0–47 to bool; omitted slots preserved |
+| `power_on`, `candle_enabled` | yes | yes | Independent light flag bits |
+| `brightness_percent` | yes | yes | 0–100; explicit `None` encodes FF, omission preserves old byte |
+| `temperature_kelvin`, `temperature_mired`, `temperature_percent` | yes | yes | Choose one temperature representation |
+| `temperature_range_kelvin` | yes | yes | Optional bounds for percent only |
+| `rgb`, `hs` | yes | yes | Choose one color representation; HS is degrees and saturation percent |
+| `light_fields` | yes | yes | Explicit raw four-byte replacement, exclusive with individual light edits |
+
+An explicit color/temperature edit selects the appropriate color/white mode;
+other bits remain unchanged. Brightness or power-only edits preserve the existing
+mode. Conflicting formats and invalid inputs are rejected.
+
+### Temperature and color conversion
+
+```python
+await lamp.set_color_temperature_percent(50)
+await lamp.set_color_temperature_percent(50, temperature_range_kelvin=(2700, 6500))
+settings = settings.with_changes(temperature_percent=50,
+                                 temperature_range_kelvin=(2700, 6500))
+```
+
+The default is the original AwoX 153–454 mired scale (0% cold, 100% warm).
+Explicit bounds are `(warmest_kelvin, coldest_kelvin)` within protocol limits;
+conversion is linear in mired using APK rounding. No automatic model discovery
+or clamp is performed. This also applies to groups, broadcasts, dual-zone
+commands, `routine_white_settings` and `power_cut_white_scene`.
+The pure helpers `mired_from_percent` and `percent_from_mired` support both scales.
+The inverse conversion clips to the chosen scale and is quantized.
+
+`routine_hs_settings` and `power_cut_hs_scene` complement RGB builders.
+Stored routines retain rounding, immediate and power-cut commands retain
+truncation. Brightness is independent of RGB value. Decoded `LightSettings`
+additionally exposes `temperature_kelvin`, `temperature_percent` (default scale),
+`hs`, and `rgb`; `LampStatus` exposes `color_temperature_percent`.
+Use `decode_light_settings(raw)` to decode exactly four unencrypted
+configuration bytes into a `LightSettings` object. The decoded object
+retains the original bytes.
+For a model-specific display, use the matching scale in both directions:
+
+```python
+warmth = light_settings.get_temperature_percent(temperature_range_kelvin=(2700, 6500))
+warmth = lamp_status.get_color_temperature_percent(temperature_range_kelvin=(2700, 6500))
+```
+
+Without a range, the methods equal the original percent properties. Missing
+or invalid white values return `None`; out-of-range values on a valid custom
+scale clip to 0 or 100. Percent is rounded and cannot preserve all native mired
+values: keep native bytes for untouched fields and use mired for exact edits.
+
+### Lossless power-cut scene edits
+
+```python
+from awox import power_cut_scene_with_changes
+
+result = await lamp.read_power_cut_mode()
+if result.success and result.response is not None:
+    config = result.response
+    if config.scene_settings is not None:
+        scene = power_cut_scene_with_changes(config.scene_bytes, brightness_percent=50)
+        write = await lamp.set_power_cut_mode("scene", scene)
+        print(write.success)
+```
+
+The pure editor returns four bytes, not a modified observation. It supports
+brightness (0–100), one temperature format (Kelvin, mired, percent with optional
+Kelvin bounds), or one color format (RGB or HS), and preserves omitted bytes.
+Explicit temperature/color selects white/color mode. Known 01/03 flags only;
+unknown scene layouts are rejected, and an inactive scene must not be inferred
+from unrelated bytes. Power/candle flags and the routine FF brightness sentinel
+are not accepted as editable power-cut parameters. Power-cut color truncation
+is retained. For new scenes use the existing builders.
+
+### Schedule read and edit semantics
+
+See [Scheduled routines](ROUTINE_BEHAVIOR.md) for execution and readback behavior.
+
+`SchedulePart.transition_minutes` is the decoded field and the field used for dataclass serialization. `SchedulePart.remaining_minutes` and `ScheduleRead.remaining_minutes` expose the device-reported duration/remainder for routine 2 only, even when the timer is disabled. `minutes` retains the generic raw duration interpretation. Check `enabled` (`start.enabled` on a complete `ScheduleRead`) separately: the value alone does not establish that a countdown is running, and an active timer's remaining time cannot reliably reconstruct its original configured duration.
+
+For a complete nightlight or dawn read, `result.response.never_off` reports whether the end routine has time mode 1, the 31:63 marker and its enable bit cleared. The following edits are pure and only build bytes:
+
+```python
+read = result.response  # require read is not None and read.complete
+start, end = read.write_parts_with_enabled(True)
+end = end.with_changes(never_off=True)
+# Send start/end with the matching lamp.set_nightlight or set_dawn_simulator.
+# Restore a finite end explicitly; no invented default time:
+end = end.with_changes(never_off=False, clock_time=(7, 0), enabled=True)
+```
+
+For a single complete timer/program read `write_parts_with_enabled` returns a one-element tuple. For paired reads it returns start and end, preserving the disabled end when the sentinel is present. An explicit `with_changes(enabled=True)` on an end with the marker is rejected unless a valid `clock_time` is supplied in the same edit. Raw reads and unrelated edits still preserve existing bytes, even if a device reports an enabled marker. The generic `with_changes` API remains byte-oriented; it does not shift weekday masks, schedule background actions or infer timing.
+
+See [stored routine behavior](DEVICE_FEATURES.md#stored-light-settings-and-routines) for transition ranges, power actions and special values.
+
+### Weekday masks for paired clock schedules
+
+Use the opt-in `schedule_end_weekdays_mask(weekdays_mask, start_time, end_time)` helper for nightlight and dawn. The mask is a seven-bit integer (Sunday bit 0, Saturday bit 6); clock times are `(hour, minute)` tuples. If the end is earlier than the start, the end mask rotates one day forward. Otherwise it is unchanged. For example:
+
+```python
+from awox import schedule_end_weekdays_mask
+
+weekdays_mask = 0x2A  # Monday, Wednesday, Friday
+start_time = (22, 0)
+end_time = (6, 0)
+start = start.with_changes(clock_time=start_time, weekdays_mask=weekdays_mask)
+end = end.with_changes(
+    clock_time=end_time,
+    weekdays_mask=schedule_end_weekdays_mask(weekdays_mask, start_time, end_time),
+)
+# End weekdays: Tuesday, Thursday, Saturday (0x54).
+```
+
+All seven days (0x7F) remain all seven days; an empty mask remains empty. Invalid clock times, sentinel times and masks outside 0..127 are rejected. Equal times are not shifted; the helper does not impose an execution order. The helper does not change repeat or enabled flags, and does not send anything. For never-off, use `end.with_changes(never_off=True)` instead. Raw reads and writes, `with_changes()` and `write_parts_with_enabled()` never shift days implicitly.
+
+Both repeating and nonrepeating clock routine pairs use this mask calculation. Each routine executes independently. With `repeat=False`, each execution clears the corresponding weekday bit and disables the routine once the mask is empty. Enabling a window after its intended start can cause the end action to execute before the next start. The helper does not perform calendar-aware first-run handling.

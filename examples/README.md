@@ -1,6 +1,6 @@
 # Standalone examples
 
-Each script demonstrates one task. The [command reference](../documentation/COMMAND_REFERENCE.md)
+Each script demonstrates one task. The [command reference](../docs/COMMAND_REFERENCE.md)
 lists the full API and its parameters.
 
 ## Run an example
@@ -15,7 +15,8 @@ Example 01 uses the standard library and a HomeControl account. Examples
 examples use a proxy and a mesh or factory login.
 
 A GATT write confirms the Bluetooth operation. Readbacks and callbacks report
-device state. The scripts do not automatically retry commands or restore prior
+device state. Response-waiting commands use `result.success` and
+`result.response`. The scripts do not automatically retry commands or restore prior
 settings.
 
 ## Examples
@@ -43,7 +44,7 @@ settings.
 | 19 | [`app_19_pir_sensor.py`](app_19_pir_sensor.py) | Read PIR settings/light and write one chosen configuration; optional sequence alternative |
 | 20 | [`app_20_sync_time_with_timezone.py`](app_20_sync_time_with_timezone.py) | Send 0x29 and 0x30 with one timestamp, about 250 ms apart |
 | 21 | [`app_21_timer.py`](app_21_timer.py) | Read, build one enabled 20-minute OFF timer, read back |
-| 22 | [`app_22_program.py`](app_22_program.py) | Read, build a weekday 18:30 blue-light program, read back |
+| 22 | [`app_22_program.py`](app_22_program.py) | Read and replace a selected program slot (1 or 2) with a weekday 18:30 blue-light entry |
 | 23 | [`app_23_nightlight.py`](app_23_nightlight.py) | Read, build a daily dim-white 21:00-23:00 window, read back |
 | 24 | [`app_24_dawn_simulator.py`](app_24_dawn_simulator.py) | Read, build a daily 06:30-07:00 white dawn window with a fade field, read back |
 | 25 | [`app_25_presence_simulator.py`](app_25_presence_simulator.py) | Read, build one weekday 09:00-09:30 white-light selection, read back |
@@ -59,9 +60,9 @@ settings.
 | --- | --- |
 | 15 and 29 | Use a direct connection to read the target's group list. Example 15 connects directly to the lamp, replaces its whole list and controls the group. Example 29 writes back the observed list once and tracks the reply. It reads the list again after a matching reply arrives. |
 | 17 and 18 | Example 17 overwrites numbered scene slot 1. Example 18 changes the power-cut setting. Its custom scene is separate from numbered scenes. |
-| 19 and 20 | Example 19 connects directly to the PIR and sends one addressless settings write. Example 20 sends clock and timezone commands and requires sufficient MTU. See [Time](../documentation/DEVICE_FEATURES.md#time). |
+| 19 and 20 | Example 19 connects directly to the PIR and sends one addressless settings write. Example 20 sends clock and timezone commands and requires sufficient MTU. See [Time](../docs/DEVICE_FEATURES.md#time). |
 | 21–25 | Each script replaces and enables a stored routine after a successful initial read. To disable it in the example, set `enabled=False` for each record in that routine. |
-| 26–28 | Connect directly. Examples 26 and 27 change mesh credentials and may assign a new mesh ID. Example 28 sends a mesh removal command. See [Provisioning](../documentation/PROVISIONING.md) for the network key and factory login requirements. |
+| 26–28 | Connect directly. Examples 26 and 27 change mesh credentials and may assign a new mesh ID. Example 28 sends a mesh removal command. See [Provisioning](../docs/PROVISIONING.md) for the network key and factory login requirements. |
 
 Set the APK model name in Examples 05, 06 and 14 for lamps that report the
 full-MAC `da.b` status layout. Example 13 requires Dual-Zone hardware. Examples 08–12 send an explicit

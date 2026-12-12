@@ -71,7 +71,7 @@ class SessionResetTests(unittest.IsolatedAsyncioTestCase):
                 self.transport.emit(0x80, bytes(newer))
 
         self.session._on_status = observe
-        result = await self.session.read_status(ID)
+        result = (await self.session.read_status(ID)).response
         self.assertEqual(len(observations), 2)
         self.assertIs(result, observations[0])
         self.assertIs(self.session.get_status(ID), observations[1])

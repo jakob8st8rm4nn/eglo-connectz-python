@@ -1,7 +1,7 @@
 """Compare a response-waiting status read, a send-only request and the cache.
 
 Requires proxy settings and the target mesh-ID/MAC mapping. read_status returns
-a newly received matching observation or None on reply timeout; transport errors
+a Result with a newly received matching observation, or success=False on reply timeout; transport errors
 still raise. request_status sends once without waiting. The later cache print
 may still show the earlier observation; it is not proof of a second reply.
 No lighting or persistent configuration is changed. The status request

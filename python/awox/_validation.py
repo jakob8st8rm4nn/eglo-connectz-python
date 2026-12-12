@@ -3,6 +3,9 @@
 import math
 
 
+DEFAULT_REPLY_TIMEOUT = 15.0
+
+
 def _valid_timeout(value, *, maximum=None) -> bool:
     if type(value) not in (int, float):
         return False

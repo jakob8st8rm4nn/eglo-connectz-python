@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import unittest
 from awox.advertisements import AdvertisementRecord, ScanObservation
 from vector_adapter import ExtendedNotification
-from awox.status import parse_lamp_status, StatusStore
+from awox.status import StatusStore
 from awox.status import parse_status_variant
 from awox.frames import decode_notification
 from awox.crypto import aes_att_encryption
@@ -141,7 +141,7 @@ class FamilyStatusTests(unittest.TestCase):
             for opcode in (128, 130):
                 n = note(code, opcode=opcode)
                 with self.subTest(name=name, opcode=opcode):
-                    state = parse_lamp_status(n)
+                    state = StatusStore({39284: '02:00:38:55:66:7F'}).update(n)
                     frame = parse_status_variant(n)
                     self.assertEqual(frame.provisioning_state_code, 96)
                     self.assertEqual(frame.raw_response, bytes((opcode,)) + n.payload)
@@ -172,7 +172,7 @@ class FamilyStatusTests(unittest.TestCase):
 
     def test_unknown_model_has_no_convenience_lamp_state(self):
         n = note(b'w\x99')
-        self.assertIsNone(parse_lamp_status(n))
+        self.assertIsNone(StatusStore({39284: '02:00:38:55:66:7F'}).update(n))
         self.assertEqual(parse_status_variant(n).raw_response, b'\x82' + n.payload)
 
     def test_full_mac_status_bytes_are_not_misused_as_product_code(self):
@@ -180,9 +180,10 @@ class FamilyStatusTests(unittest.TestCase):
         p = bytearray(n.payload)
         p[3:5] = b'4\x12'
         n = ExtendedNotification(130, 'mesh_status_raw', bytes(p), bytes(p))
-        self.assertEqual(parse_status_variant(n).layout, 'da.b')
-        self.assertTrue(parse_status_variant(n).is_on)
-        self.assertIsNone(parse_lamp_status(n))
+        frame = parse_status_variant(n)
+        self.assertEqual(frame.layout, 'da.b')
+        self.assertTrue(frame.is_on)
+        self.assertIsNone(StatusStore({frame.mesh_id: frame.mac_address}).update(n))
 
     def test_compact_control_status_keeps_raw_layout_and_provisioning(self):
         n = note(b' X')

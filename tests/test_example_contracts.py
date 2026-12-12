@@ -37,8 +37,8 @@ class ExampleContracts(unittest.TestCase):
             21: ('ScheduleWritePart.timer(20,', 'read_timer(', 'set_timer('),
             22: ('weekdays_mask=0b0111110', 'read_program(', 'set_program('),
             23: ('read_nightlight(', 'set_nightlight(', '0x7F'),
-            24: ('read_dawn_simulator(', 'set_dawn_simulator(', 'fade_minutes=30'),
-            25: ('with_half_hour_slot(18, True)', 'read_presence_simulator(',
+            24: ('read_dawn_simulator(', 'set_dawn_simulator(', 'transition_minutes=30'),
+            25: ('with_changes(slot_changes={18: True})', 'read_presence_simulator(',
                  'set_presence_simulator('),
             26: ('BUTTON_GROUPS = (0x8000, 0x8001, 0x8002)',
                  'factory_credentials(', 'setup.provision(',
@@ -47,7 +47,7 @@ class ExampleContracts(unittest.TestCase):
                  'provisioning_byte=record.provisioning_byte'),
             28: ('remove_from_mesh(', 'except ConnectionLost:'),
             29: ('read_mesh_groups(', 'send_and_track_reply(', 'receipt.wait()',
-                 'parse_mesh_groups_set_result(', 'timeout=5.0'),
+                 'parse_mesh_groups_set_result(', 'timeout=15.0'),
         }
         for number, checks in features.items():
             path = next(EXAMPLES.glob(f'app_{number:02d}_*.py'))

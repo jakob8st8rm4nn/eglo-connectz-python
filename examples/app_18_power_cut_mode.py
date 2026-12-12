@@ -41,10 +41,10 @@ async def main():
             lamp = mesh.lamp(MESH_ID)
             current = await lamp.read_power_cut_mode(timeout=15)
             print("Current power-cut settings:", current)
-            if current is None:
+            if not current.success or current.response is None:
                 print("No power-cut response; nothing was written.")
                 return
-            print("Stored power-cut scene settings:", current.scene_settings)
+            print("Stored power-cut scene settings:", current.response.scene_settings)
 
             # One deliberate setting change, followed by a separate read.
             response = await lamp.set_power_cut_mode(POWER_CUT_MODE, scene=scene, timeout=15)

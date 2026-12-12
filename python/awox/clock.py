@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from .frames import ExtendedCommand, ExtendedNotification, query_frame
+
 
 @dataclass(frozen=True)
 class Time29Ack:
@@ -31,7 +33,15 @@ class Time29Ack:
         return self.status_code == 0
 
 
-from .frames import ExtendedCommand, query_frame
+def parse_time29_ack(notification: ExtendedNotification) -> Time29Ack:
+    """Decode a 0x29 notification and preserve its raw payload.
+
+    Raise ValueError for another opcode or a payload shorter than three bytes.
+    """
+    if notification.opcode != 0x29 or len(notification.payload) < 3:
+        raise ValueError("expected a 0x29 notification with at least three payload bytes")
+    return Time29Ack(notification.payload[2], notification.payload)
+
 
 UTC_2000_UNIX_SECONDS = 946684800
 MAX_TIME_SECONDS = 0xFFFFFFFF

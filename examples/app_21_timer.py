@@ -34,10 +34,10 @@ async def main():
             lamp = mesh.lamp(MESH_ID)
             current = await lamp.read_timer(timeout=15)
             print("Current timer:", current)
-            if current is None or not current.complete:
+            if not current.success or current.response is None:
                 print("No valid timer response; nothing was written.")
                 return
-            print("Stored timer light settings:", current.start.light_settings)
+            print("Stored timer light settings:", current.response.start.light_settings)
 
             await asyncio.sleep(2)
 
@@ -52,7 +52,7 @@ async def main():
             readback = await lamp.read_timer(timeout=15)
             print("Timer after writing:", readback)
             print("Stored timer light settings:",
-                  readback.start.light_settings if readback is not None and readback.complete else None)
+                  readback.response.start.light_settings if readback.success and readback.response is not None else None)
 
 
 if __name__ == "__main__":

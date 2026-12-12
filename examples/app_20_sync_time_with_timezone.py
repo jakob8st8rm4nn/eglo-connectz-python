@@ -8,7 +8,7 @@ only 0x30 below that threshold. This example requires sufficient MTU and
 does not perform an automatic fallback. Both commands use the same timestamp. 0x30
 starts about 250 ms after 0x29 starts, without waiting for its reply. Backend
 queues can alter the actual write spacing. A 0x29 reply reports 0 for success
-or a nonzero result code. None means no reply. The App can retry a negative
+or a nonzero result code. Result.response=None means no reply. The App can retry a negative
 0x29 result. This example sends each command once.
 """
 

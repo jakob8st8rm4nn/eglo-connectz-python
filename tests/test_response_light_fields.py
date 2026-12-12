@@ -5,7 +5,7 @@ from vector_adapter import parse_power_cut_get_mode, ExtendedNotification
 from awox.light_settings import decode_light_settings
 from awox.schedule import parse_schedule_read
 from awox.presence import parse_presence_read
-from awox.status import parse_lamp_status
+from awox.status import StatusStore
 
 
 def schedule(routine, light=b'\x03\x64\x11\xfe', *, b4=0, b5=20):
@@ -131,7 +131,8 @@ class LightSettingsTests(unittest.TestCase):
         p = (bytes.fromhex('dd 9c 01 00 00 96 20 b8 44 33 38')
              + bytes((1, 0x17, 138)) + bytes.fromhex('ff ff 50 be 60'))
         assert len(p) == 19
-        state = parse_lamp_status(ExtendedNotification(0x80, 'mesh_status_raw', p, p))
+        store = StatusStore({0x9CDD: "02:00:38:33:44:B8"})
+        state = store.update(ExtendedNotification(0x80, 'mesh_status_raw', p, p))
         self.assertTrue(state.is_color_mode)
         self.assertTrue(state.candle_active)
         self.assertTrue(state.color_cycle_active)

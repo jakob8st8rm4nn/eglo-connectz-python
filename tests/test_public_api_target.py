@@ -53,19 +53,19 @@ class PublicCommands(unittest.IsolatedAsyncioTestCase):
         await self.lamp.write_mesh_groups((0x8000,))
         self.assertEqual(self.packets()[0][0], 0x0C)
         self.transport.reply = (0x0C, b'\x34\x12\x00')
-        answer = await self.lamp.set_mesh_groups((0x8001,), timeout=.1)
+        answer = (await self.lamp.set_mesh_groups((0x8001,), timeout=.1)).response
         self.assertTrue(answer.success)
         self.assertEqual(answer.mesh_id, ID)
         self.assertEqual(answer.status_code, 0)
         self.assertEqual(len(self.packets()), 2)
         self.transport.reply = None
-        self.assertIsNone(await self.lamp.set_mesh_groups((), timeout=.01))
+        self.assertIsNone((await self.lamp.set_mesh_groups((), timeout=.01)).response)
         self.assertEqual(len(self.packets()), 3)
 
     async def test_power_cut_return_is_same_struct_as_old_api(self):
         await self.lamp.write_power_cut_mode('on')
         self.transport.reply = (0x42, b'\x34\x12\x94')
-        response = await self.lamp.set_power_cut_mode('previous', timeout=.1)
+        response = (await self.lamp.set_power_cut_mode('previous', timeout=.1)).response
         self.assertEqual((response.mesh_id, response.status_code, response.status),
                          (ID, 0x94, 'timeout'))
         self.assertEqual([p[0] for p in self.packets()], [0x42, 0x42])
@@ -75,15 +75,15 @@ class PublicCommands(unittest.IsolatedAsyncioTestCase):
             routine_white_settings(20, 50, power_on=True), enabled=True)
         await self.lamp.write_presence_simulator(settings)
         self.transport.reply = (0x3B, b'\x34\x12\x00\x3b\x01')
-        result = await self.lamp.set_presence_simulator(settings, timeout=.1)
+        result = (await self.lamp.set_presence_simulator(settings, timeout=.1)).response
         self.assertEqual(result.status_code, 0)
         self.assertTrue(result.success)
         self.assertEqual([p[0] for p in self.packets()], [0x3B, 0x3B])
 
     async def test_time_with_timezone_decoded_ack_and_time30_independence(self):
         self.transport.reply = (0x29, bytes((0, 0, 0x94)))
-        result = await self.mesh.set_time_with_timezone(
-            946684800000, 'CET-1', timeout=.1)
+        result = (await self.mesh.set_time_with_timezone(
+            946684800000, 'CET-1', timeout=.1)).response
         self.assertEqual(result.status_code, 0x94)
         self.assertFalse(result.success)
         self.transport.reply = None
@@ -111,9 +111,26 @@ class PublicCommands(unittest.IsolatedAsyncioTestCase):
             await self.lamp.set_dual_zone_color_temperature_mired(zone, 999)
         self.assertEqual(len(self.packets()), 7)
 
+    async def test_temperature_percent_targets_match_mired_wire(self):
+        for target in (self.lamp, self.mesh.group(0x8000), self.mesh.broadcast()):
+            await target.set_color_temperature_percent(50, transition_ms=700)
+            await target.set_color_temperature_mired(304, transition_ms=700)
+            await target.set_color_temperature_percent(100, temperature_range_kelvin=(2700,6500))
+            await target.set_color_temperature_mired(370)
+        await self.lamp.set_dual_zone_color_temperature_percent(0, 50)
+        await self.lamp.set_dual_zone_color_temperature_mired(0, 304)
+        await self.lamp.set_dual_zone_color_temperature_percent(1, 100, temperature_range_kelvin=(2700,6500))
+        await self.mesh.set_dual_zone_color_temperature_mired(ID, 1, 370)
+        packets=self.packets()
+        self.assertEqual(len(packets),16)
+        self.assertEqual(packets[::2],packets[1::2])
+        with self.assertRaises(ValueError):
+            await self.lamp.set_color_temperature_percent(101)
+        self.assertEqual(len(self.packets()),16)
+
     async def test_hs_commands_match_raw_and_rgb_wire_bytes(self):
-        await self.lamp.set_hs(240, 50, transition=700)
-        await self.lamp.set_hs_raw(169, 127, transition=700)
+        await self.lamp.set_hs(240, 50, transition_ms=700)
+        await self.lamp.set_hs_raw(169, 127, transition_ms=700)
         await self.lamp.set_hs(0, 100)
         await self.lamp.set_rgb(255, 0, 0)
         await self.lamp.set_dual_zone_hs(0, 240, 50)
@@ -156,14 +173,14 @@ class PublicCommands(unittest.IsolatedAsyncioTestCase):
             5, 21, 0, routine_white_settings(20, 50, power_on=True), enabled=True)
         second = ScheduleWritePart.clock(
             6, 23, 0, routine_white_settings(20, 50, power_on=False), enabled=True)
-        result = await self.lamp.set_nightlight(first, second, timeout=.2)
+        result = (await self.lamp.set_nightlight(first, second, timeout=.2)).response
         self.assertTrue(result.complete)
         self.assertTrue(result.end_sent)
         self.assertEqual([p[0] for p in self.packets()], [0x33, 0x33])
         self.assertEqual([p[12] for p in self.packets()], [0x10, 0x11])
         timer = ScheduleWritePart.timer(
             20, routine_white_settings(20, 50, power_on=False), enabled=True)
-        timer_result = await self.lamp.set_timer(timer, timeout=.2)
+        timer_result = (await self.lamp.set_timer(timer, timeout=.2)).response
         self.assertTrue(timer_result.complete)
         self.assertEqual(len(self.packets()), 3)
 
@@ -174,7 +191,7 @@ class PublicCommands(unittest.IsolatedAsyncioTestCase):
         end = ScheduleWritePart.clock(
             8, 21, 0, routine_white_settings(20, 50, power_on=False), enabled=True)
         self.transport.reply = (0x33, bytes((ID & 255, ID >> 8, 0, 0, 7)))
-        answer = await self.lamp.set_dawn_simulator(start, end, timeout=.1)
+        answer = (await self.lamp.set_dawn_simulator(start, end, timeout=.1)).response
         self.assertFalse(answer.end_sent)
         self.assertFalse(answer.complete)
         self.assertEqual(len(self.packets()), 1)
@@ -197,7 +214,7 @@ class PublicCommands(unittest.IsolatedAsyncioTestCase):
         await self.mesh.connect()
         self.transport.writes.clear()
         self.lamp = self.mesh.lamp(ID)
-        answer = await self.lamp.read_nightlight(timeout=.2)
+        answer = (await self.lamp.read_nightlight(timeout=.2)).response
         self.assertIsNotNone(answer)
         self.assertTrue(answer.complete)
         self.assertEqual(answer.start.routine_id, 5)
@@ -206,16 +223,16 @@ class PublicCommands(unittest.IsolatedAsyncioTestCase):
 
     async def test_bad_first_read_never_requests_second(self):
         self.transport.reply = (0x35, bytes.fromhex('3412ff8205'))
-        result = await self.lamp.read_nightlight(timeout=.1)
+        result = (await self.lamp.read_nightlight(timeout=.1)).response
         self.assertIsNotNone(result)
         self.assertIsNone(result.end)
         self.assertEqual(result.start.error_code, 0x82)
         self.assertEqual(len(self.packets()), 1)
 
     async def test_confirmed_set_timeout_does_not_fake_success(self):
-        self.assertIsNone(await self.lamp.set_power_cut_mode('on', timeout=.01))
-        self.assertIsNone(await self.mesh.set_time_with_timezone(
-            946684800000, 'CET-1', timeout=.01))
+        self.assertIsNone((await self.lamp.set_power_cut_mode('on', timeout=.01)).response)
+        self.assertIsNone((await self.mesh.set_time_with_timezone(
+            946684800000, 'CET-1', timeout=.01)).response)
         self.assertEqual([p[0] for p in self.packets()], [0x42, 0x29])
 
     async def test_api_names_have_no_hidden_aliases(self):

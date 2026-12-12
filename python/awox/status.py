@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import re
 import time
-from colorsys import hsv_to_rgb
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Callable, Mapping
 
 from .frames import ExtendedCommand, ExtendedNotification, _frame_bytes, addressed_query
-from ._numeric import percentage_to_value, value_to_percentage
+from ._numeric import value_to_percentage
+from .lighting import (APP_MIN_BRIGHTNESS_NATIVE, APP_MAX_BRIGHTNESS_NATIVE,
+                       MIN_MIREDS, MAX_MIREDS, mired_from_percent, percent_from_mired,
+                       _kelvin_from_mired, _hs_from_native, _rgb_from_hs)
 from ._validation import _validate_received_at, _valid_mesh_destination, is_valid_unicast_mesh_id
 from .model_properties import (
     _is_light_model, _is_light_model_name, lookup_dual_zone_properties, lookup_model_properties,
@@ -55,7 +57,9 @@ class LampStatus:
     @property
     def brightness_percent(self) -> int:
         """Return the APK-rounded brightness percentage (0..100)."""
-        return value_to_percentage(self.brightness_raw, 2, 254)
+        return value_to_percentage(
+            self.brightness_raw, APP_MIN_BRIGHTNESS_NATIVE, APP_MAX_BRIGHTNESS_NATIVE
+        )
 
     @property
     def color_temperature_mired(self) -> int | None:
@@ -65,28 +69,33 @@ class LampStatus:
     @property
     def color_temperature_kelvin(self) -> int | None:
         """Return the available white temperature, rounded to integer Kelvin."""
+        return _kelvin_from_mired(self.color_temperature_mired)
+
+    @property
+    def color_temperature_percent(self) -> int | None:
+        """Return warmth on the original AwoX scale."""
+        return self.get_color_temperature_percent()
+
+    def get_color_temperature_percent(
+        self, *, temperature_range_kelvin: tuple[int, int] | None = None,
+    ) -> int | None:
+        """Rounded warmth on the chosen scale; None if unavailable or invalid."""
         mired = self.color_temperature_mired
-        return round(1_000_000 / mired) if mired is not None and mired > 0 else None
+        if mired is None or not MIN_MIREDS <= mired <= MAX_MIREDS:
+            return None
+        return percent_from_mired(mired, temperature_range_kelvin=temperature_range_kelvin)
 
     @property
     def hs(self) -> tuple[float, float] | None:
         """Return color as (hue degrees, saturation percent) when available."""
         if self.hs_raw is None:
             return None
-        hue, saturation = self.hs_raw
-        if not 0 <= hue <= 254 or not 0 <= saturation <= 255:
-            return None
-        return (hue * 360.0 / 254) % 360.0, min(254, saturation) * 100.0 / 254
+        return _hs_from_native(*self.hs_raw)
 
     @property
     def rgb(self) -> tuple[int, int, int] | None:
         """Return RGB color at full HSV value, with brightness reported separately."""
-        hs = self.hs
-        if hs is None:
-            return None
-        hue, saturation = hs
-        red, green, blue = hsv_to_rgb(hue / 360.0, saturation / 100.0, 1.0)
-        return int(red * 255 + 0.5), int(green * 255 + 0.5), int(blue * 255 + 0.5)
+        return _rgb_from_hs(self.hs)
 
     @property
     def provisioning_state_code(self) -> int | None:
@@ -114,28 +123,6 @@ class LampStatus:
         return None if self.mode is None else bool(self.mode & 0x10)
 
 
-def parse_lamp_status(
-    notification: ExtendedNotification, *, received_at: float | None = None
-) -> LampStatus | None:
-    """Decode the main lamp status in the da.d layout.
-
-    Use StatusStore to resolve alternate layouts against registered devices.
-    received_at is a finite monotonic timestamp or None (now).
-    """
-    payload = notification.payload
-    if isinstance(payload, (bytes, bytearray, memoryview)):
-        size = payload.nbytes if isinstance(payload, memoryview) else len(payload)
-        if size != 19:
-            return None
-    frame = parse_status_variant(notification)
-    if frame is None or (frame.zone_raw != 1 or not _is_supported_da_d_lamp(frame)):
-        return None
-    status = _lamp_status_from_frame(frame)
-    if received_at is not None:
-        status = replace(status, received_monotonic=_validate_received_at(received_at))
-    return status
-
-
 def _packet_light_model(product_code: bytes) -> bool | None:
     return _is_light_model(bytes((product_code[1] & ~0x10, product_code[0])))
 
@@ -158,7 +145,7 @@ def _lamp_status_from_frame(
     percent = frame.temperature_percent_raw if not is_color else None
     temperature = frame.white_temperature_mired
     if percent is not None and percent <= 100:
-        temperature = percentage_to_value(percent, 153, 454)
+        temperature = mired_from_percent(percent)
     return LampStatus(
         mesh_id=frame.mesh_id,
         mac_tail_reversed=frame.mac_tail_reversed,
@@ -168,7 +155,7 @@ def _lamp_status_from_frame(
         brightness_raw=frame.brightness_raw,
         hs_raw=(frame.hue_raw, frame.saturation_raw) if is_color else None,
         white_temperature_mired=(
-            temperature if not is_color and temperature is not None and 153 <= temperature <= 454
+            temperature if not is_color and temperature is not None and MIN_MIREDS <= temperature <= MAX_MIREDS
             else None
         ),
         source_opcode=frame.source_opcode,

@@ -67,7 +67,7 @@ class ColorCodecTests(unittest.TestCase):
 
     def test_native_saturation_supports_0xff(self):
         self.assertEqual(color_payload_native(0, 255), bytes.fromhex('06 00 ff 02 00'))
-        self.assertEqual(color_payload_native(254, 255, transition=5000), bytes.fromhex('06 fe ff 32 00'))
+        self.assertEqual(color_payload_native(254, 255, transition_ms=5000), bytes.fromhex('06 fe ff 32 00'))
         decoded = open_frame(SYNTHETIC_KEY, build_color_native(SYNTHETIC_KEY, DEVICE_ID, 254, 255))
         self.assertEqual(decoded.data, bytes.fromhex('9c dd 01 00 03 06 fe ff 02 00'))
 

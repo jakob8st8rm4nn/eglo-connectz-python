@@ -60,8 +60,19 @@ async def read_local_status(mac, mesh_id, mesh_name, mesh_password, model_name=N
         lambda: BleakGattTransport(device), credentials, {mesh_id: mac},
         device_models=models,
     ) as mesh:
-        return await mesh.lamp(mesh_id).read_status()
+        result = await mesh.lamp(mesh_id).read_status()
+        if result.success:
+            assert result.response is not None
+            print(result.response.brightness_percent)
+        else:
+            print("No valid lamp status received", result.response)
+        return result
 ```
+
+Ordinary reply-waiting methods return `Result[T]` even on a reply timeout.
+Use `result.success` to check the outcome and `result.response` to access the
+received data. `bool(result)` also reflects success; use `response is not None`
+to inspect diagnostic data even on failure. Transport failures and cancellation still propagate.
 
 The Linux process must reach the BlueZ system D-Bus service. Lamps with the
 mislabeled `1911` descriptor additionally require access to a passive HCI monitor

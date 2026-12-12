@@ -22,7 +22,7 @@ secrets/
 
 # Transient diagnostics, reports and private hardware captures
 /audit/
-/documentation/archive/
+/docs/archive/
 /updates/
 *.log
 *.jsonl

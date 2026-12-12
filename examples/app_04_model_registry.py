@@ -5,7 +5,7 @@ lookup inputs. A code can match several names; a descriptor entry alone does
 not establish that every physical device implements its listed properties.
 """
 
-from awox import lookup_model, lookup_models_by_code, lookup_model_properties
+from awox import lookup_model, lookup_models_by_code
 
 # Change these two independent lookup inputs to inspect other APK entries.
 # Use model_lookup_code from a parsed advertisement, not the raw model_code.
@@ -32,7 +32,15 @@ def main():
 
     print("Registered model:", model.name)
     print("Protocol family:", model.protocol)
-    properties = lookup_model_properties(model.name)
+    print("Adjustable white range (K):", model.color_temperature_range_kelvin)
+    print("Dual Zone:", model.is_dual_zone)
+    if model.is_dual_zone:
+        for zone in (0, 1):
+            print(f"Zone {zone} controls:", model.zone_properties(zone))
+    if model.fixed_white_picker_percent is not None:
+        print("Fixed white picker (%):", model.fixed_white_picker_percent)
+
+    properties = model.properties
     if properties is None:
         print("No APK descriptor properties found.")
         return

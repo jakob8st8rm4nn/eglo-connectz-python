@@ -18,9 +18,8 @@ a snapshot may contain old records. Backend metadata can merge packets and is
 not necessarily one original radio advertisement.
 
 `status.parse_status_variant` exposes the APK da.b/da.c/da.d structures,
-including the raw provisioning code and `zone_raw`. `parse_lamp_status` is a separate,
-conservative lamp-only view for the observed `da.d` layout. `StatusStore`
-also accepts supported main lamp `da.b` and `da.c` lamp observations.
+including the raw provisioning code and `zone_raw`. `StatusStore` accepts
+supported main-lamp observations in all three layouts.
 The raw session cache and lamp view match the registered mesh ID and the
 full MAC for `da.b` or the transmitted MAC suffix for the other layouts.
 The `da.d` byte at payload offset 11 is retained as raw data.

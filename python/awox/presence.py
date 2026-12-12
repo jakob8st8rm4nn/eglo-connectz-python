@@ -9,9 +9,10 @@ as 24 hour boxes, but the wire representation is 48 distinct bits.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Mapping
 
-from .light_settings import LightSettings, decode_light_settings
-from ._numeric import _weekdays_byte
+from .light_settings import LightSettings, decode_light_settings, _edit_light_fields
+from ._numeric import _UNSET, Unset, _flag, _edit_weekdays, _integer
 
 
 @dataclass(frozen=True)
@@ -146,65 +147,56 @@ class PresenceWritePart:
     ) -> "PresenceWritePart":
         """Create routine 1 with all 48 half-hour slots initially clear.
 
-        Select slots explicitly with with_half_hour_slot. Unspecified fields
+        Select slots explicitly with with_changes(slot_changes=...). Unspecified fields
         start at zero, as in the APK i9.p.c buffer. No device I/O.
         """
-        return (
-            cls(b"\x01" + bytes(13))
-            .with_light_fields(light_fields)
-            .with_weekdays(weekdays_mask, repeat)
-            .with_random_enabled(random_enabled)
-            .with_enabled(enabled)
+        return cls(b"\x01" + bytes(13)).with_changes(
+            light_fields=light_fields, weekdays_mask=weekdays_mask, repeat=repeat,
+            random_enabled=random_enabled, enabled=enabled,
         )
-
-    def with_light_fields(self, light_fields: bytes) -> "PresenceWritePart":
-        """Replace only the four light bytes; use routine_*_settings to build them."""
-        if not isinstance(light_fields, (bytes, bytearray)) or len(light_fields) != 4:
-            raise ValueError("routine light fields must contain exactly four bytes")
-        return PresenceWritePart(
-            self.settings[:2] + bytes(light_fields) + self.settings[6:]
-        )
-
-    def with_weekdays(self, mask: int, repeat: bool) -> "PresenceWritePart":
-        """Seven weekdays, Sunday=bit0; recurrence=bit7, as in APK i9.p.c."""
-        weekdays = _weekdays_byte(mask, repeat)
-        return PresenceWritePart(
-            self.settings[:1] + bytes((weekdays,)) + self.settings[2:]
-        )
-
-    def with_random_enabled(self, enabled: bool) -> "PresenceWritePart":
-        """Change only the APK random bit, retaining all other stored bits."""
-        if type(enabled) is not bool:
-            raise TypeError("random_enabled must be bool")
-        data = bytearray(self.settings)
-        data[12] = (data[12] & 0xFE) | int(enabled)
-        return PresenceWritePart(bytes(data))
 
     @property
     def enabled(self) -> bool:
-        """Whether the presence simulator is enabled in these raw settings."""
         return bool(self.settings[0] & 0x80)
 
-    def with_enabled(self, value: bool) -> "PresenceWritePart":
-        """Return a new part with the presence enable bit changed."""
-        if type(value) is not bool:
-            raise TypeError("enabled must be a bool")
-        data = bytearray(self.settings)
-        data[0] = (data[0] & 0x7F) | (0x80 if value else 0)
-        return PresenceWritePart(bytes(data))
-
-    def with_half_hour_slot(self, index: int, enabled: bool) -> "PresenceWritePart":
-        """Change exactly one of the 48 fields (slot 0 = 00:00-00:30)."""
-        if type(index) is not int or not 0 <= index < 48:
-            raise ValueError("slot index must be 0..47")
-        if type(enabled) is not bool:
-            raise TypeError("slot value must be a bool")
-        data = bytearray(self.settings)
-        byte_index, bit = 6 + index // 8, 1 << (index % 8)
-        data[byte_index] = (
-            (data[byte_index] | bit) if enabled else (data[byte_index] & ~bit)
+    def with_changes(self, *,
+        enabled: bool | Unset = _UNSET,
+        weekdays_mask: int | Unset = _UNSET,
+        repeat: bool | Unset = _UNSET,
+        random_enabled: bool | Unset = _UNSET,
+        slot_changes: Mapping[int, bool] | Unset = _UNSET,
+        power_on: bool | Unset = _UNSET,
+        brightness_percent: int | None | Unset = _UNSET,
+        temperature_kelvin: int | Unset = _UNSET,
+        temperature_mired: int | Unset = _UNSET,
+        temperature_percent: int | Unset = _UNSET,
+        temperature_range_kelvin: tuple[int, int] | None = None,
+        rgb: tuple[int, int, int] | Unset = _UNSET,
+        hs: tuple[float, float] | Unset = _UNSET,
+        candle_enabled: bool | Unset = _UNSET,
+        light_fields: bytes | Unset = _UNSET,
+    ) -> PresenceWritePart:
+        """Return a new part, preserving all omitted fields and slot bits."""
+        raw = bytearray(self.settings)
+        if enabled is not _UNSET:
+            raw[0] = (raw[0] & 127) | (_flag(enabled, "enabled") << 7)
+        raw[1] = _edit_weekdays(raw[1], weekdays_mask, repeat)
+        raw[2:6] = _edit_light_fields(self.settings[2:6],
+            power_on=power_on, brightness_percent=brightness_percent,
+            temperature_kelvin=temperature_kelvin, temperature_mired=temperature_mired,
+            temperature_percent=temperature_percent, temperature_range_kelvin=temperature_range_kelvin,
+            rgb=rgb, hs=hs, candle_enabled=candle_enabled, light_fields=light_fields,
         )
-        return PresenceWritePart(bytes(data))
+        if random_enabled is not _UNSET:
+            raw[12] = (raw[12] & 0xFE) | _flag(random_enabled, "random_enabled")
+        if slot_changes is not _UNSET:
+            if not isinstance(slot_changes, Mapping):
+                raise TypeError("slot_changes must map slot indices to bool values")
+            for index, value in slot_changes.items():
+                _integer(index, 0, 47, "slot index")
+                byte_index, bit = 6 + index // 8, 1 << (index % 8)
+                raw[byte_index] = (raw[byte_index] & ~bit) | (_flag(value, "slot value") * bit)
+        return PresenceWritePart(bytes(raw))
 
 
 @dataclass(frozen=True)

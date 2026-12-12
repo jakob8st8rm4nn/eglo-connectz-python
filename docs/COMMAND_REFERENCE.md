@@ -14,6 +14,10 @@ Lighting ranges, units and fade limits are in [Lighting values](PYTHON_API.md#li
 
 ## Session and targets
 
+Ordinary reads and ACK-waiting setters return `Result[T]` (`success`, `response`).
+See [uniform results](PYTHON_API.md#uniform-results-for-device-requests).
+Raw receipt, send-only and provisioning interfaces remain unchanged.
+
 ### AwoXMeshSession
 
 | Method | Meaning |
@@ -29,11 +33,11 @@ Lighting ranges, units and fade limits are in [Lighting values](PYTHON_API.md#li
 | `read_mesh_groups(self, destination, *, timeout=15.0)` | Read the full current membership list, never replay across reconnects. |
 | `read_nightlight(self, destination, *, timeout: 'float' = 15.0)` | Read-only APK 0x35 routines 5 and (if valid first reply) 6. |
 | `read_pair_response(self)` | Read the current connection's Pair1914 response. |
-| `read_pir_luminosity_raw(self, destination, *, timeout=15.0)` | 0x13 addressed query; returns raw 0..255 or None, not lux. |
+| `read_pir_luminosity_raw(self, destination, *, timeout=15.0)` | 0x13 addressed query; returns `Result[int]` (raw 0..255, not lux). |
 | `read_pir_settings(self, destination, *, timeout=15.0)` | 0x12 addressed query; reply has no source address or request ID. |
 | `read_power_cut_mode(self, destination, *, timeout=15.0)` | Read a stored configuration on this *current* mesh connection. |
 | `read_presence_simulator(self, destination, *, timeout=15.0)` | Read-only APK 0x3C presence simulator, routine 1, once. |
-| `read_program(self, destination, *, timeout: 'float' = 15.0)` | Read-only APK time program (0x35, routine 3), once. |
+| `read_program(self, destination, *, slot: int = 1, timeout: 'float' = 15.0)` | Read one program slot (0x35, routine 3 or 4). |
 | `read_schedule_part(self, destination, routine_id, *, timeout=15.0)` | Request one specified 0x35 routine and decode its response, if received. |
 | `read_status(self, mesh_id, *, timeout=15.0)` | Send one addressed 0x0A request and wait for a new status observation. |
 | `read_timer(self, destination, *, timeout: 'float' = 15.0)` | Read-only APK countdown timer (0x35, routine 2), once. |
@@ -48,24 +52,27 @@ Lighting ranges, units and fade limits are in [Lighting values](PYTHON_API.md#li
 | `set_dual_zone_hs_raw(self, destination, zone, hue_raw, saturation_raw) -> 'None'` | Send dual-zone native hue and saturation values without RGB conversion. |
 | `set_dual_zone_color_temperature_kelvin(self, destination, zone, kelvin) -> 'None'` | Convert Kelvin to mired and send one dual-zone temperature command. |
 | `set_dual_zone_color_temperature_mired(self, destination, zone, mired) -> 'None'` | Send a dual-zone temperature command using a mired value directly. |
+| `set_dual_zone_color_temperature_percent(destination, zone, percent, *, temperature_range_kelvin=None)` | Convert warmth to mired and send one zone command. |
 | `set_dual_zone_power(self, destination: 'int', zone: 'int', enabled: 'bool') -> 'None'` | Write dual-zone power using a Boolean on/off value. |
 | `set_dual_zone_rgb(self, destination, zone, red, green, blue) -> 'None'` | Convert RGB to the dual-zone native color representation and send once. |
 | `set_mesh_credentials(self, name: str \| bytes, password: str \| bytes) -> None` | Write the supplied mesh name and password to the current connection. |
-| `set_mesh_groups(self, destination: 'int', addresses, *, timeout: 'float' = 5.0) -> 'groups.MeshGroupSetResponse \| None'` | Replace memberships and return the addressed 0x0C ACK, if observed. See [Provisioning](PROVISIONING.md#explicit-single-steps) for the explicit factory exception. |
+| `set_mesh_groups(self, destination: 'int', addresses, *, timeout: 'float' = 15.0) -> 'Result[groups.MeshGroupSetResponse]'` | Replace memberships and return the addressed 0x0C ACK, if observed. See [Provisioning](PROVISIONING.md#explicit-single-steps) for the explicit factory exception. |
 | `set_network_key(self, key)` | Send one encoded network-key frame. |
 | `set_network_parameters(self, settings)` | Send the network parameter frame from ProvisioningSettings. |
 | `set_nightlight(self, destination, start, end, *, timeout: 'float' = 15.0)` | Write APK routines 5/6; ONLY continue on the device's 0x99 reply. |
 | `set_pir_settings(self, settings)` | Send one unaddressed 0x11 PIR configuration. No device ACK is awaited. |
-| `set_power_cut_mode(self, destination, mode, scene=None, *, timeout: 'float' = 5.0) -> 'power_cut.PowerCutSetResponse \| None'` | Write 0x42, await the matching ACK and return its decoded result. |
-| `set_presence_simulator(self, destination, settings, *, timeout: 'float' = 15.0) -> 'presence.PresenceSetResponse \| None'` | One original 0x3B configuration write; no automatic recovery. |
-| `set_program(self, destination, settings, *, timeout: 'float' = 15.0)` | Write exactly one APK 0x33 program routine 3, no hidden automation. |
+| `set_power_cut_mode(self, destination, mode, scene=None, *, timeout: 'float' = 15.0) -> 'Result[power_cut.PowerCutSetResponse]'` | Write 0x42, await the matching ACK and return its decoded result. |
+| `set_presence_simulator(self, destination, settings, *, timeout: 'float' = 15.0) -> 'Result[presence.PresenceSetResponse]'` | One original 0x3B configuration write; no automatic recovery. |
+| `set_program(self, destination, settings, *, slot: int = 1, timeout: 'float' = 15.0)` | Write one program slot (0x33, routine 3 or 4) and await its ACK. |
 | `set_quiet_mode(self, destination, *, action, enabled, parameter=30)` | Send one Quiet Mode command. When enabling, `parameter` is the duration in seconds. A 0x40 notification is not a correlated ACK. |
 | `set_schedule_part(self, destination, part) -> 'None'` | One raw 0x33 schedule write; the caller owns any follow-up. |
 | `set_time(self, unix_milliseconds, offset_seconds)` | Explicit one-shot APK 0x30 time write for this MESH SESSION. |
-| `set_time_with_timezone(self, unix_milliseconds, posix_rule, *, timeout: 'float' = 5.0) -> 'clock.Time29Ack \| None'` | Send 0x29 and wait for the APK status, but never sync 0x30 automatically. |
+| `set_time_with_timezone(self, unix_milliseconds, posix_rule, *, timeout: 'float' = 15.0) -> 'Result[clock.Time29Ack]'` | Send 0x29 and wait for the APK status, but never sync 0x30 automatically. |
 | `set_timer(self, destination, settings, *, timeout: 'float' = 15.0)` | Write exactly one APK 0x33 timer routine 2; possible persistent change. |
 | `write_mesh_groups(self, destination: 'int', addresses) -> 'None'` | Replace group list once, without an acknowledgement wait. |
 | `write_power_cut_mode(self, destination, mode, scene=None) -> 'None'` | Write one 0x42 mode without an ACK wait. |
+| `write_timer(self, destination, settings) -> None` | Send timer routine 2 without waiting for a device ACK. |
+| `write_program(self, destination, settings, *, slot: int = 1) -> None` | Send one program slot without waiting for a device ACK. |
 | `write_presence_simulator(self, destination, settings) -> 'None'` | Send one 0x3B presence configuration without awaiting a device ACK. |
 | `write_time_with_timezone(self, unix_milliseconds: int, posix_rule: str) -> None` | Send one 0x29 time and timezone write without waiting for a device reply. |
 
@@ -87,21 +94,22 @@ Missing or expired observations return `None`. Use
 | `read_pir_settings(self, *, timeout: 'float' = 15.0)` | Read PIR settings for this lamp; the protocol reply has no device address. |
 | `read_power_cut_mode(self, *, timeout=15.0)` | Read the stored power-cut mode, without changing the setting. |
 | `read_presence_simulator(self, *, timeout=15.0)` | Read-only APK 0x3C presence simulator, routine 1, once. |
-| `read_program(self, *, timeout: 'float' = 15.0)` | Read-only APK time program (0x35, routine 3), once. |
+| `read_program(self, *, slot: int = 1, timeout: 'float' = 15.0)` | Read one program slot (0x35, routine 3 or 4). |
 | `read_schedule_part(self, routine_id, *, timeout=15.0)` | Read one selected schedule routine without reading its companion routine. |
 | `read_status(self, *, timeout=15.0)` | Query this lamp once and wait for a fresh status notification. |
 | `request_status(self) -> None` | Send one 0x0A query for this lamp. Observe responses via the status cache or callback. |
 | `read_timer(self, *, timeout: 'float' = 15.0)` | Read-only APK countdown timer (0x35, routine 2), once. |
 | `recall_scene(self, index: 'int') -> 'None'` | Recall native scene index 0..255 (APK selector 05), one write. |
 | `save_scene(self, index: 'int') -> 'None'` | Save current state to native scene index 0..255 (APK selector 04). |
-| `set_brightness_percent(self, percent: 'int', *, transition: 'int' = 200) -> 'None'` | Set 0..100%; transition is in milliseconds (default 200). |
-| `set_brightness_raw(self, level: 'int', *, transition: 'int' = 200) -> 'None'` | Send native brightness 1..255; transition in milliseconds (default 200). |
+| `set_brightness_percent(self, percent: 'int', *, transition_ms: int = 200) -> 'None'` | Set 0..100%; transition is in milliseconds (default 200). |
+| `set_brightness_raw(self, level: 'int', *, transition_ms: int = 200) -> 'None'` | Send native brightness 1..255; transition in milliseconds (default 200). |
 | `set_candle_mode(self, enabled: 'bool') -> 'None'` | APK set_candle_mode: one effect write, no automatic power-on. |
 | `set_color_cycle(self, enabled: 'bool') -> 'None'` | APK color_sequence_colors: one start/stop write, no implicit extras. |
-| `set_hs(hue_degrees, saturation_percent, *, transition=200)` | Set hue in degrees and saturation in percent. |
-| `set_hs_raw(self, hue_raw: 'int', saturation_raw: 'int', *, transition: 'int' = 200) -> 'None'` | Set raw hue and saturation; transition in milliseconds (default 200). |
-| `set_color_temperature_kelvin(self, kelvin: 'int', *, transition: 'int' = 200) -> 'None'` | Set Kelvin; transition in milliseconds (default 200). |
-| `set_color_temperature_mired(self, mired: 'int', *, transition: 'int' = 200) -> 'None'` | Send 153..454 mired; transition in milliseconds (default 200). |
+| `set_hs(hue_degrees, saturation_percent, *, transition_ms=200)` | Set hue in degrees and saturation in percent. |
+| `set_hs_raw(self, hue_raw: 'int', saturation_raw: 'int', *, transition_ms: int = 200) -> 'None'` | Set raw hue and saturation; transition in milliseconds (default 200). |
+| `set_color_temperature_kelvin(self, kelvin: 'int', *, transition_ms: int = 200) -> 'None'` | Set Kelvin; transition in milliseconds (default 200). |
+| `set_color_temperature_mired(self, mired: 'int', *, transition_ms: int = 200) -> 'None'` | Send 153..454 mired; transition in milliseconds (default 200). |
+| `set_color_temperature_percent(percent, *, temperature_range_kelvin=None, transition_ms=200)` | Warmth 0–100%; default 153–454 mired or explicit Kelvin bounds. |
 | `set_dawn_simulator(self, start, end, *, timeout: 'float' = 15.0)` | Write APK routines 7/8; MAY change persistent lamp automation. |
 | `set_dual_zone_brightness_percent(self, zone: 'int', percent: 'int') -> 'None'` | Set brightness percentage for a selected lamp zone. |
 | `set_dual_zone_brightness_raw(self, zone: 'int', level: 'int') -> 'None'` | Set a native brightness value for a selected lamp zone. |
@@ -109,19 +117,22 @@ Missing or expired observations return `None`. Use
 | `set_dual_zone_hs_raw(self, zone: 'int', hue_raw: 'int', saturation_raw: 'int') -> 'None'` | Set native hue and saturation for a selected lamp zone. |
 | `set_dual_zone_color_temperature_kelvin(self, zone: 'int', kelvin: 'int') -> 'None'` | Set Kelvin color temperature for a selected lamp zone. |
 | `set_dual_zone_color_temperature_mired(self, zone: 'int', mired: 'int') -> 'None'` | Set mired color temperature for a selected lamp zone. |
+| `set_dual_zone_color_temperature_percent(zone, percent, *, temperature_range_kelvin=None)` | Convert warmth to mired and send one zone command. |
 | `set_dual_zone_power(self, zone: 'int', enabled: 'bool') -> 'None'` | Set on/off for one zone on this lamp. Raw state 2 remains low-level. |
 | `set_dual_zone_rgb(self, zone: 'int', red: 'int', green: 'int', blue: 'int') -> 'None'` | Set RGB color for a selected lamp zone. |
-| `set_mesh_groups(self, groups, *, timeout: 'float' = 5.0)` | REPLACE ALL memberships with a single 0x0C command. |
+| `set_mesh_groups(self, groups, *, timeout: 'float' = 15.0)` | REPLACE ALL memberships with a single 0x0C command. |
 | `set_nightlight(self, start, end, *, timeout: 'float' = 15.0)` | Write APK routines 5/6; ONLY continue on the device's 0x99 reply. |
 | `set_power(self, enabled: 'bool') -> 'None'` | Send exactly one on/off control; never wait for a device ACK. |
-| `set_power_cut_mode(self, mode, scene=None, *, timeout: 'float' = 5.0)` | Save a power-cut setting with one 0x42 command and await its ACK. |
+| `set_power_cut_mode(self, mode, scene=None, *, timeout: 'float' = 15.0)` | Save a power-cut setting with one 0x42 command and await its ACK. |
 | `set_presence_simulator(self, settings, *, timeout: 'float' = 15.0)` | One original 0x3B configuration write; no automatic recovery. |
-| `set_program(self, settings, *, timeout: 'float' = 15.0)` | Write exactly one APK 0x33 program routine 3, no hidden automation. |
-| `set_rgb(self, red: 'int', green: 'int', blue: 'int', *, transition: 'int' = 200) -> 'None'` | Set RGB; transition is in milliseconds (default 200). |
+| `set_program(self, settings, *, slot: int = 1, timeout: 'float' = 15.0)` | Write one program slot (0x33, routine 3 or 4) and await its ACK. |
+| `set_rgb(self, red: 'int', green: 'int', blue: 'int', *, transition_ms: int = 200) -> 'None'` | Set RGB; transition is in milliseconds (default 200). |
 | `set_schedule_part(self, part) -> 'None'` | Write a single schedule part, without waiting or continuing a pair. |
 | `set_timer(self, settings, *, timeout: 'float' = 15.0)` | Write exactly one APK 0x33 timer routine 2; possible persistent change. |
 | `write_mesh_groups(self, groups) -> 'None'` | Replace the full group list without waiting for a device reply. |
 | `write_power_cut_mode(self, mode, scene=None) -> 'None'` | Send one power-cut-mode write without waiting for the 0x42 reply. |
+| `write_timer(self, settings) -> None` | Send timer routine 2 without waiting for a device ACK. |
+| `write_program(self, settings, *, slot: int = 1) -> None` | Send one program slot without waiting for a device ACK. |
 | `write_presence_simulator(self, settings) -> 'None'` | Send one 0x3B presence setting without waiting for an ACK. |
 
 ### MeshTarget
@@ -130,16 +141,17 @@ Missing or expired observations return `None`. Use
 | --- | --- |
 | `recall_scene(self, index: 'int') -> 'None'` | Recall native scene index 0..255 (APK selector 05), one write. |
 | `save_scene(self, index: 'int') -> 'None'` | Save current state to native scene index 0..255 (APK selector 04). |
-| `set_brightness_percent(self, percent: 'int', *, transition: 'int' = 200) -> 'None'` | Set 0..100%; transition is in milliseconds (default 200). |
-| `set_brightness_raw(self, level: 'int', *, transition: 'int' = 200) -> 'None'` | Send native brightness 1..255; transition in milliseconds (default 200). |
+| `set_brightness_percent(self, percent: 'int', *, transition_ms: int = 200) -> 'None'` | Set 0..100%; transition is in milliseconds (default 200). |
+| `set_brightness_raw(self, level: 'int', *, transition_ms: int = 200) -> 'None'` | Send native brightness 1..255; transition in milliseconds (default 200). |
 | `set_candle_mode(self, enabled: 'bool') -> 'None'` | APK set_candle_mode: one effect write, no automatic power-on. |
 | `set_color_cycle(self, enabled: 'bool') -> 'None'` | APK color_sequence_colors: one start/stop write, no implicit extras. |
-| `set_hs(hue_degrees, saturation_percent, *, transition=200)` | Set hue in degrees and saturation in percent. |
-| `set_hs_raw(self, hue_raw: 'int', saturation_raw: 'int', *, transition: 'int' = 200) -> 'None'` | Set raw hue and saturation; transition in milliseconds (default 200). |
-| `set_color_temperature_kelvin(self, kelvin: 'int', *, transition: 'int' = 200) -> 'None'` | Set Kelvin; transition in milliseconds (default 200). |
-| `set_color_temperature_mired(self, mired: 'int', *, transition: 'int' = 200) -> 'None'` | Send 153..454 mired; transition in milliseconds (default 200). |
+| `set_hs(hue_degrees, saturation_percent, *, transition_ms=200)` | Set hue in degrees and saturation in percent. |
+| `set_hs_raw(self, hue_raw: 'int', saturation_raw: 'int', *, transition_ms: int = 200) -> 'None'` | Set raw hue and saturation; transition in milliseconds (default 200). |
+| `set_color_temperature_kelvin(self, kelvin: 'int', *, transition_ms: int = 200) -> 'None'` | Set Kelvin; transition in milliseconds (default 200). |
+| `set_color_temperature_mired(self, mired: 'int', *, transition_ms: int = 200) -> 'None'` | Send 153..454 mired; transition in milliseconds (default 200). |
+| `set_color_temperature_percent(percent, *, temperature_range_kelvin=None, transition_ms=200)` | Warmth 0–100%; default 153–454 mired or explicit Kelvin bounds. |
 | `set_power(self, enabled: 'bool') -> 'None'` | Send exactly one on/off control; never wait for a device ACK. |
-| `set_rgb(self, red: 'int', green: 'int', blue: 'int', *, transition: 'int' = 200) -> 'None'` | Set RGB; transition is in milliseconds (default 200). |
+| `set_rgb(self, red: 'int', green: 'int', blue: 'int', *, transition_ms: int = 200) -> 'None'` | Set RGB; transition is in milliseconds (default 200). |
 
 ### Receipt
 
@@ -192,38 +204,50 @@ Missing or expired observations return `None`. Use
 | Function | Meaning |
 | --- | --- |
 | `brightness_native_from_percent(percent: 'int') -> 'int'` | Convert 0..100% to the app slider range [2, 254] (half-up). |
-| `brightness_payload_native(level: 'int', *, transition: 'int' = 200) -> 'bytes'` | Encode brightness with transition in milliseconds (default 200 ms). |
-| `build_brightness_native(session_key: 'bytes', mesh_id: 'int', level: 'int', *, transition: 'int' = 200) -> 'bytes'` | Create encrypted brightness command; transition in milliseconds. |
-| `build_brightness_percent(session_key: 'bytes', mesh_id: 'int', percent: 'int', *, transition: 'int' = 200) -> 'bytes'` |  Build one brightness frame using the existing 0..100% conversion. |
+| `brightness_payload_native(level: 'int', *, transition_ms: int = 200) -> 'bytes'` | Encode brightness with transition in milliseconds (default 200 ms). |
+| `build_brightness_native(session_key: 'bytes', mesh_id: 'int', level: 'int', *, transition_ms: int = 200) -> 'bytes'` | Create encrypted brightness command; transition in milliseconds. |
+| `build_brightness_percent(session_key: 'bytes', mesh_id: 'int', percent: 'int', *, transition_ms: int = 200) -> 'bytes'` |  Build one brightness frame using the existing 0..100% conversion. |
 | `build_candle_command(session_key: 'bytes', mesh_id: 'int', enabled: 'bool') -> 'bytes'` | APK i9.v: 08 00 / 10 (01 or 00) 01; one addressed frame. |
 | `build_color_cycle_command(session_key: 'bytes', mesh_id: 'int', enabled: 'bool') -> 'bytes'` | APK i9.w (color_sequence_colors): 00 03, 41=start / 47=stop. |
-| `build_color_native(session_key: 'bytes', mesh_id: 'int', hue: 'int', saturation: 'int', *, transition: 'int' = 200) -> 'bytes'` | Build one colour command, transition in milliseconds; no I/O. |
-| `build_color_rgb(session_key: 'bytes', mesh_id: 'int', r: 'int', g: 'int', b: 'int', *, transition: 'int' = 200) -> 'bytes'` | Build an APK-style RGB colour frame; brightness is not sent. |
+| `build_color_native(session_key: 'bytes', mesh_id: 'int', hue: 'int', saturation: 'int', *, transition_ms: int = 200) -> 'bytes'` | Build one colour command, transition in milliseconds; no I/O. |
+| `build_color_rgb(session_key: 'bytes', mesh_id: 'int', r: 'int', g: 'int', b: 'int', *, transition_ms: int = 200) -> 'bytes'` | Build an APK-style RGB colour frame; brightness is not sent. |
 | `build_power_command(session_key: 'bytes', mesh_id: 'int', on: 'bool') -> 'bytes'` | Create one recorded 17-byte device power frame, no Bluetooth I/O. |
-| `build_temperature_kelvin(session_key: 'bytes', mesh_id: 'int', kelvin: 'int', *, transition: 'int' = 200) -> 'bytes'` |  Build one white-temperature frame after converting Kelvin to mired. |
-| `build_temperature_mired(session_key: 'bytes', mesh_id: 'int', mired: 'int', *, transition: 'int' = 200) -> 'bytes'` | Create encrypted white-temperature command; transition in milliseconds. |
-| `color_hsv(destination: 'int', hue: 'float', saturation: 'float', *, transition: 'int' = 200) -> 'ExtendedCommand'` | i9.x.c, with transition in milliseconds (default 200). |
-| `color_payload_native(hue: 'int', saturation: 'int', *, transition: 'int' = 200) -> 'bytes'` | Encode native HSV; transition in milliseconds (default 200). |
+| `build_temperature_kelvin(session_key: 'bytes', mesh_id: 'int', kelvin: 'int', *, transition_ms: int = 200) -> 'bytes'` |  Build one white-temperature frame after converting Kelvin to mired. |
+| `build_temperature_mired(session_key: 'bytes', mesh_id: 'int', mired: 'int', *, transition_ms: int = 200) -> 'bytes'` | Create encrypted white-temperature command; transition in milliseconds. |
+| `build_temperature_percent(session_key, mesh_id, percent, *, temperature_range_kelvin=None, transition_ms=200)` | Build the equivalent percentage-based white-temperature frame. |
+| `color_hsv(destination: 'int', hue: 'float', saturation: 'float', *, transition_ms: int = 200) -> 'ExtendedCommand'` | i9.x.c, with transition in milliseconds (default 200). |
+| `color_payload_native(hue: 'int', saturation: 'int', *, transition_ms: int = 200) -> 'bytes'` | Encode native HSV; transition in milliseconds (default 200). |
 | `dual_zone_brightness(destination: 'int', zone: 'int', percent: 'int') -> 'ExtendedCommand'` |  Encode the existing dual-zone brightness percentage as a frame. |
 | `dual_zone_color(destination: 'int', zone: 'int', red: 'int', green: 'int', blue: 'int') -> 'ExtendedCommand'` |  Encode RGB as one dual-zone color frame. |
 | `dual_zone_brightness_native(destination: int, zone: int, level: int) -> ExtendedCommand` | Build a Dual-Zone brightness frame using native values 1–255. |
 | `dual_zone_color_native(destination: int, zone: int, hue: int, saturation: int) -> ExtendedCommand` | Build a Dual-Zone color frame with hue 0–254 and saturation 0–255. |
 | `dual_zone_power(destination: 'int', state: 'int', zone: 'int') -> 'ExtendedCommand'` | Raw state 0,1,2; state 2 has no established 'toggle' meaning. |
-| `dual_zone_temperature(destination: 'int', zone: 'int', percent: 'int') -> 'ExtendedCommand'` |  Encode the original percentage-based dual-zone temperature frame. |
+| `dual_zone_temperature(destination, zone, percent, *, temperature_range_kelvin=None) -> 'ExtendedCommand'` |  Encode the original percentage-based dual-zone temperature frame. |
 | `dual_zone_temperature_mired(destination: int, zone: int, mired: int) -> ExtendedCommand` | Build a Dual-Zone white-temperature frame using 153–454 mired. |
+| `decode_light_settings(raw) -> LightSettings` | Decode exactly four unencrypted light configuration bytes and retain the original bytes. |
+| `hs_to_native(hue_degrees, saturation_percent) -> tuple[int, int]` | Encode the same raw hue and saturation as `set_hs()`. |
 | `hsv_to_native(hue: 'float', saturation: 'float') -> 'tuple[int, int]'` | i9.x.c: Android HSV floats -> native hue/saturation, with float32 truncation. |
 | `mired_from_kelvin(kelvin: 'int') -> 'int'` | Calculate approximate device mired from Kelvin (inverse scale). |
+| `mired_from_percent(percent, *, temperature_range_kelvin=None)` | Convert warmth to mired; optional Kelvin bounds. |
+| `percent_from_mired(mired, *, temperature_range_kelvin=None)` | Convert to rounded warmth percentage; clip to the selected scale. |
 | `native_scene(destination: 'int', index: 'int', *, save: 'bool') -> 'ExtendedCommand'` | APK i9.a0/j9.a0: native 05 00, selectors 04=save / 05=recall. |
 | `quiet_mode(destination: 'int', *, action: 'int', enabled: 'bool', parameter: 'int' = 30) -> 'ExtendedCommand'` | APK i9.q: one 40 action targetLE enabled parameter query. |
 | `rgb_to_native(r: 'int', g: 'int', b: 'int') -> 'tuple[int, int]'` | Convert 8-bit RGB as Android Color.colorToHSV -> i9.x.c native bytes. |
-| `set(destination: 'int', property_name: 'str', value, *, transition: 'int' = 200) -> 'ExtendedCommand'` | Encode an immediate property write; transition in milliseconds. |
-| `temperature_payload_mired(mired: 'int', *, transition: 'int' = 200) -> 'bytes'` | Encode white temperature; transition is in milliseconds (default 200). |
-| `transition_bytes(transition: 'int' = 200) -> 'bytes'` | Encode transition in milliseconds, little-endian 100-ms units. |
+| `set(destination: 'int', property_name: 'str', value, *, transition_ms: int = 200) -> 'ExtendedCommand'` | Encode an immediate property write; transition in milliseconds. Legacy percentage properties clamp integer values to 0–100. |
+| `temperature_payload_mired(mired: 'int', *, transition_ms: int = 200) -> 'bytes'` | Encode white temperature; transition is in milliseconds (default 200). |
+| `transition_bytes(transition_ms: int = 200) -> 'bytes'` | Encode transition in milliseconds, little-endian 100-ms units. |
 
 ## Model metadata
 
 | Function | Behavior |
 | --- | --- |
+| `lookup_model_properties(name)` | Return the app descriptor tuple for a registered name, or `None`. |
+| `lookup_models_by_code(model_lookup_code)` | Return all model entries matching the scanner-masked code, or an empty tuple. Pass `AdvertisementRecord.model_lookup_code`. |
+| `registered_model_code(name)` | Return the raw two-byte descriptor code for a registered name, or `None`. |
+| `AwoXModel.properties` | Return the app descriptor properties in their original order, including duplicates. |
+| `AwoXModel.is_dual_zone` | Indicate whether the app descriptor defines Dual Zone controls. |
+| `AwoXModel.zone_properties(zone)` | Return the app controls for zone 0 or 1, or `None` if unavailable. |
+| `AwoXModel.fixed_white_picker_percent` | Return the app's fixed white-picker percentage, or `None`. |
 | `AwoXModel.color_temperature_range_kelvin` | Return `(min_kelvin, max_kelvin)` for adjustable white. Use the documented model range when available or 2200–6500 K otherwise, including Dual Zone. Return `None` for fixed-white, RGBW and other devices without adjustable white. |
 | `lookup_dual_zone_properties(name: str, zone: int) -> tuple[str, ...] \| None` | Return the APK controls for zone 0 or 1 of a known Dual Zone model. |
 | `lookup_fixed_white_picker_percent(name: str) -> int \| None` | Return the APK's fixed white-picker setting in percent when known. |
@@ -251,9 +275,11 @@ Missing or expired observations return `None`. Use
 | `parse_power_cut_set(decrypted_response: 'bytes') -> 'PowerCutSetResponse'` | Decode the complete 0x42 reply, including the device address, status code and raw response bytes. |
 | `parse_power_cut_set_status(decrypted_response: 'bytes') -> 'str \| None'` | Decode only the documented 0x42 ACK status; preserve raw bytes upstream. |
 | `power_cut_color_scene(brightness_percent: 'int', red: 'int', green: 'int', blue: 'int') -> 'bytes'` | APK Power-Cut COLOR scene selected from RGB: [03, brightness%, H, S]. |
+| `power_cut_hs_scene(brightness_percent, hue_degrees, saturation_percent)` | Four scene bytes using the truncating color scale. |
+| `power_cut_scene_with_changes(scene, *, brightness_percent=…, temperature_kelvin=…, temperature_mired=…, temperature_percent=…, temperature_range_kelvin=None, rgb=…, hs=…)` | Edit known stored scene bytes, preserving omitted fields and power-cut color truncation. |
 | `power_cut_get_mode(destination: 'int') -> 'ExtendedCommand'` | APK i9.h.c: CRC/length-framed 0x43 + address LE16; offline only. |
 | `power_cut_set_mode(destination: 'int', mode: 'str', scene: 'bytes \| None' = None) -> 'ExtendedCommand'` | APK i9.i.c + u8.b.d: opcode 0x42, address, 4 scene bytes, mode. |
-| `power_cut_white_scene(brightness_percent: 'int', temperature_percent: 'int') -> 'bytes'` | PowerCut scene WHITE: four *configuration* bytes, not an immediate light write. |
+| `power_cut_white_scene(brightness_percent, temperature_percent=…, *, temperature_kelvin=…, temperature_mired=…, temperature_range_kelvin=None) -> 'bytes'` | Four stored white-scene bytes. Supply exactly one temperature format; optional Kelvin bounds apply to percentage input only. |
 
 ## Stored routine builders
 
@@ -261,15 +287,16 @@ These builders prepare fields for a later schedule or presence write.
 
 | Builder | Purpose |
 | --- | --- |
-| `routine_white_settings(brightness_percent, temperature_percent, *, power_on, candle_enabled=False)` | Four stored white-light bytes. Temperature 0–100% maps to 153–454 mired. Brightness `None` encodes `FF`. |
+| `routine_white_settings(brightness_percent, temperature_percent=…, *, temperature_kelvin=…, temperature_mired=…, temperature_range_kelvin=None, power_on, candle_enabled=False)` | Four stored white-light bytes. Supply one temperature format; default percentage scale 153–454 mired. Brightness `None` encodes `FF`. |
 | `routine_color_settings(brightness_percent, red, green, blue, *, power_on, candle_enabled=False)` | Four stored color bytes. RGB is converted to hue and saturation with APK rounding. Brightness is supplied separately. |
-| `ScheduleWritePart.timer(minutes, light_fields, *, enabled, fade_minutes=0)` | Build new relative timer settings for routine 2. |
-| `ScheduleWritePart.clock(routine_id, hour, minute, light_fields, *, enabled, weekdays_mask=0, repeat=False, fade_minutes=0)` | Build new clock settings for program, nightlight or dawn. Sunday is weekday bit 0. |
+| `routine_hs_settings(brightness_percent, hue_degrees, saturation_percent, *, power_on, candle_enabled=False)` | Four stored color bytes using the routine rounding rule. |
+| `ScheduleWritePart.timer(minutes, light_fields, *, enabled, transition_minutes=0)` | Build new relative timer settings for routine 2; transition 0–63 minutes. |
+| `ScheduleWritePart.clock(routine_id, hour, minute, light_fields, *, enabled, weekdays_mask=0, repeat=False, transition_minutes=0)` | Build new clock settings for program (3/4), nightlight (5/6) or dawn (7/8); transition 0–63 minutes. Sunday is weekday bit 0. |
 | `ScheduleWritePart.from_read(part)` | Copy the ten setting bytes from a valid `SchedulePart`. For grouped read results, pass `start` or `end` separately. |
-| `PresenceWritePart.create(light_fields, *, enabled, weekdays_mask=0, repeat=False, random_enabled=False)` | Build routine 1 with all 48 half-hour slots initially clear. Select them with `with_half_hour_slot(index, enabled)`. |
+| `PresenceWritePart.create(light_fields, *, enabled, weekdays_mask=0, repeat=False, random_enabled=False)` | Build routine 1 with all 48 half-hour slots initially clear. Select them with `with_changes(slot_changes={index: enabled})`. |
 | `PresenceWritePart.from_read(reading)` | Copy the setting bytes from a valid addressed `PresenceRead`. |
 
-The `with_…` methods return an updated settings value. A later encoder can
+`ScheduleWritePart.with_changes(...)` and `PresenceWritePart.with_changes(...)` return new immutable settings values; omitted fields and unrelated bits remain unchanged. See [configuration editing](PYTHON_API.md#immutable-configuration-editing). A later encoder can
 normalize protocol fields, such as time mode for timers and part markers for
 paired writes. See [model-specific protocol features](DEVICE_FEATURES.md).
 
@@ -277,6 +304,7 @@ paired writes. See [model-specific protocol features](DEVICE_FEATURES.md).
 
 | Function | Meaning |
 | --- | --- |
+| `schedule_end_weekdays_mask(weekdays_mask, start_time, end_time)` | Return the seven-bit end mask for a finite window, rotating one day forward when the end time precedes the start. Pure helper; no I/O. |
 | `parse_schedule_read(decrypted_response: 'bytes') -> 'SchedulePart'` | Decode only fields established in g9.j.e's 0x35 receiver. |
 | `parse_schedule_set(decrypted_response: 'bytes') -> 'ScheduleSetResponse'` | APK g9.j.e 0x33 receiver: addr LE, status, action, routine. |
 | `schedule_get(destination: 'int', routine_id: 'int') -> 'ExtendedCommand'` | APK i9.e/j9.e: 35 + addressLE16 + routine ID (read only). |
@@ -307,6 +335,7 @@ paired writes. See [model-specific protocol features](DEVICE_FEATURES.md).
 | --- | --- |
 | `build_time(unix_milliseconds: 'int', offset_seconds: 'int') -> 'ExtendedCommand'` | APK i9.s.c, property ``time``, query opcode 0x30. |
 | `build_time_with_timezone(unix_milliseconds: 'int', posix_rule: 'str') -> 'ExtendedCommand'` | APK i9.t.c, property ``time_with_timezone``, opcode 0x29. |
+| `awox.parse_time29_ack(notification) -> Time29Ack` | Decode a 0x29 notification and retain its raw payload. |
 
 ## provisioning
 

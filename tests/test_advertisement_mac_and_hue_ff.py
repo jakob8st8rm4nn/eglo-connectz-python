@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from awox.advertisements import AdvertisementRecord
 from awox.esphome_proxy import ESPHomeProxy
 from vector_adapter import ExtendedNotification
-from awox.status import parse_lamp_status
+from awox.status import StatusStore
 
 # Observed Connect.Z AwoX long/short profile (anonymized reference fixture).
 # Embedded MAC tail is 02 EE DD CC, while the BLE address ends CC:DD:EE:02.
@@ -102,7 +102,7 @@ class AdvertisementMacHueTests(unittest.TestCase):
                    + bytes((1, 7, 138)) + b'\xff\xff' + bytes((255, 254, 0x60)))
         assert len(payload) == 19
         packet = ExtendedNotification(0x80, 'mesh_status_raw', payload, payload)
-        status = parse_lamp_status(packet, received_at=1.0)
+        status = StatusStore({0x9CDD: "02:00:CC:DD:EE:01"}).update(packet)
         self.assertIsNotNone(status)
         self.assertTrue(status.color_cycle_active)
         self.assertEqual(status.hs_raw[0], 255)

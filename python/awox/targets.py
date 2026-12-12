@@ -16,14 +16,16 @@ from .power_cut import PowerCutConfiguration, PowerCutSetResponse
 from .schedule import SchedulePart, ScheduleRead, ScheduleWritePart, ScheduleWriteResult
 from .presence import PresenceRead, PresenceWritePart, PresenceSetResponse
 from .pir import PirSettings
-from ._validation import _valid_mesh_destination
-from .lighting import color_payload_native, hsv_to_native, rgb_to_native
-from .lighting import DEFAULT_TRANSITION
+from .result import Result
+from ._validation import DEFAULT_REPLY_TIMEOUT, _valid_mesh_destination
+from .lighting import color_payload_native, hs_to_native, rgb_to_native
+from .lighting import DEFAULT_TRANSITION_MS
 from .lighting import _candle_payload, _color_cycle_payload, _scene_payload
 from .lighting import (
     brightness_payload_native,
     brightness_native_from_percent,
     mired_from_kelvin,
+    mired_from_percent,
     temperature_payload_mired,
 )
 
@@ -59,73 +61,83 @@ class MeshTarget:
         await self._send(b"\x00\x06", bytes((enabled,)))
 
     async def set_brightness_raw(
-        self, level: int, *, transition: int = DEFAULT_TRANSITION
+        self, level: int, *, transition_ms: int = DEFAULT_TRANSITION_MS
     ) -> None:
-        """Send native brightness 1..255; transition in milliseconds (default 200)."""
+        """Send native brightness 1..255; transition_ms in milliseconds (default 200)."""
         await self._send(
-            b"\x00\x08", brightness_payload_native(level, transition=transition)
+            b"\x00\x08", brightness_payload_native(level, transition_ms=transition_ms)
         )
 
     async def set_brightness_percent(
-        self, percent: int, *, transition: int = DEFAULT_TRANSITION
+        self, percent: int, *, transition_ms: int = DEFAULT_TRANSITION_MS
     ) -> None:
-        """Set 0..100%; transition is in milliseconds (default 200).
+        """Set 0..100%; transition_ms is in milliseconds (default 200).
 
         Integer percentages use the APK MathUtils numeric rounding rule;
         this does not establish end-to-end Android slider behavior.
         """
         await self.set_brightness_raw(
-            brightness_native_from_percent(percent), transition=transition
+            brightness_native_from_percent(percent), transition_ms=transition_ms
         )
 
     async def set_color_temperature_mired(
-        self, mired: int, *, transition: int = DEFAULT_TRANSITION
+        self, mired: int, *, transition_ms: int = DEFAULT_TRANSITION_MS
     ) -> None:
-        """Send 153..454 mired; transition in milliseconds (default 200).
+        """Send 153..454 mired; transition_ms in milliseconds (default 200).
 
         No model-specific clamp is applied.
         """
         await self._send(
-            b"\x03\x00", temperature_payload_mired(mired, transition=transition)
+            b"\x03\x00", temperature_payload_mired(mired, transition_ms=transition_ms)
         )
 
     async def set_color_temperature_kelvin(
-        self, kelvin: int, *, transition: int = DEFAULT_TRANSITION
+        self, kelvin: int, *, transition_ms: int = DEFAULT_TRANSITION_MS
     ) -> None:
-        """Set Kelvin; transition in milliseconds (default 200).
+        """Set Kelvin; transition_ms in milliseconds (default 200).
 
         Kelvin conversion is approximate, not a model-specific limit.
         """
         await self.set_color_temperature_mired(
-            mired_from_kelvin(kelvin), transition=transition
+            mired_from_kelvin(kelvin), transition_ms=transition_ms
+        )
+
+    async def set_color_temperature_percent(
+        self, percent: int, *, temperature_range_kelvin: tuple[int, int] | None = None,
+        transition_ms: int = DEFAULT_TRANSITION_MS,
+    ) -> None:
+        """Set warmth 0..100, using the APK range or explicit Kelvin bounds."""
+        await self.set_color_temperature_mired(
+            mired_from_percent(percent, temperature_range_kelvin=temperature_range_kelvin),
+            transition_ms=transition_ms,
         )
 
     async def set_hs_raw(
-        self, hue_raw: int, saturation_raw: int, *, transition: int = DEFAULT_TRANSITION
+        self, hue_raw: int, saturation_raw: int, *, transition_ms: int = DEFAULT_TRANSITION_MS
     ) -> None:
-        """Set raw hue 0..254 and saturation 0..255, with a transition in ms."""
+        """Set raw hue 0..254 and saturation 0..255, with a transition_ms in ms."""
         await self._send(
-            b"\x03\x00", color_payload_native(hue_raw, saturation_raw, transition=transition)
+            b"\x03\x00", color_payload_native(hue_raw, saturation_raw, transition_ms=transition_ms)
         )
 
     async def set_hs(
-        self, hue_degrees: float, saturation_percent: float, *, transition: int = DEFAULT_TRANSITION
+        self, hue_degrees: float, saturation_percent: float, *, transition_ms: int = DEFAULT_TRANSITION_MS
     ) -> None:
         """Send hue in degrees (0..360) and saturation in percent (0..100)."""
-        hue, saturation = hsv_to_native(hue_degrees, saturation_percent / 100)
-        await self.set_hs_raw(hue, saturation, transition=transition)
+        hue, saturation = hs_to_native(hue_degrees, saturation_percent)
+        await self.set_hs_raw(hue, saturation, transition_ms=transition_ms)
 
     async def set_rgb(
-        self, red: int, green: int, blue: int, *, transition: int = DEFAULT_TRANSITION
+        self, red: int, green: int, blue: int, *, transition_ms: int = DEFAULT_TRANSITION_MS
     ) -> None:
-        """Set RGB; transition is in milliseconds (default 200).
+        """Set RGB; transition_ms is in milliseconds (default 200).
 
         Android/Skia-style RGB to hue/saturation; brightness is not sent.
         Black (0,0,0) does NOT turn the lamp off: as in the original APK
         encoder, hue=0/saturation=0 and brightness remains unchanged.
         """
         hue, saturation = rgb_to_native(red, green, blue)
-        await self.set_hs_raw(hue, saturation, transition=transition)
+        await self.set_hs_raw(hue, saturation, transition_ms=transition_ms)
 
     async def set_candle_mode(self, enabled: bool) -> None:
         """APK set_candle_mode: one effect write, no automatic power-on.
@@ -186,14 +198,14 @@ class Lamp(MeshTarget):
         """Send one status query and observe any response separately."""
         await self._mesh.request_status(self.destination)
 
-    async def read_status(self, *, timeout: float = 15.0) -> LampStatus | None:
+    async def read_status(self, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[LampStatus]:
         """Query this lamp once and wait for a fresh status notification."""
         return await self._mesh.read_status(self.destination, timeout=timeout)
 
-    async def read_mesh_groups(self, *, timeout: float = 15.0) -> MeshGroupMembership | None:
+    async def read_mesh_groups(self, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[MeshGroupMembership]:
         """Read the entire stored group list with a single addressed 0x08 query.
 
-        None means no valid reply, NOT an empty membership list. The returned
+        Result.response=None means no valid reply, NOT an empty membership list. The returned
         object's group_addresses is a tuple of group IDs; raw_response is
         retained. Address matching is not cryptographic device attribution.
         """
@@ -203,19 +215,18 @@ class Lamp(MeshTarget):
         """Replace the full group list without waiting for a device reply."""
         await self._mesh.write_mesh_groups(self.destination, groups)
 
-    async def set_mesh_groups(self, groups: list[int] | tuple[int, ...], *, timeout: float = 5.0) -> MeshGroupSetResponse | None:
+    async def set_mesh_groups(self, groups: list[int] | tuple[int, ...], *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[MeshGroupSetResponse]:
         """REPLACE ALL memberships with a single 0x0C command.
 
         A result with success=True is a device ACK, NOT verified persistence;
-        use read_mesh_groups() separately to check stored data. None means no
-        answer, not success. No retry or automatic rollback.
+        use read_mesh_groups() separately to check stored data. Result.response=None means no answer. No retry or automatic rollback.
         """
         return await self._mesh.set_mesh_groups(self.destination, groups, timeout=timeout)
 
-    async def read_power_cut_mode(self, *, timeout: float = 15.0) -> PowerCutConfiguration | None:
+    async def read_power_cut_mode(self, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[PowerCutConfiguration]:
         """Read the stored power-cut mode, without changing the setting.
 
-        Returns None when no 0x43 response arrives. The response address is
+        Result.response is None when no 0x43 response arrives. The response address is
         checked, but is not an authenticated identity or causal ACK.
         """
         return await self._mesh.read_power_cut_mode(self.destination, timeout=timeout)
@@ -224,13 +235,13 @@ class Lamp(MeshTarget):
         """Send one power-cut-mode write without waiting for the 0x42 reply."""
         await self._mesh.write_power_cut_mode(self.destination, mode, scene)
 
-    async def set_power_cut_mode(self, mode: str, scene: bytes | None = None, *, timeout: float = 5.0) -> PowerCutSetResponse | None:
+    async def set_power_cut_mode(self, mode: str, scene: bytes | None = None, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[PowerCutSetResponse]:
         """Save a power-cut setting with one 0x42 command and await its ACK.
 
         mode: 'on', 'previous' or 'scene'; for a scene supply four bytes from
         power_cut_white_scene()/power_cut_color_scene(). No automatic readback.
-        None means no 0x42 response before the local timeout. A received
-        device TIMEOUT code (0x94) is returned as status='timeout'.
+        Result.response=None means no 0x42 response before the local timeout. A received
+        device TIMEOUT code (0x94) is exposed as response.status='timeout'.
         The APK's ordinary 'on' write uses scene bytes 00000000; this is not
         a byte-preserving restore of an existing inactive scene (e.g. FFFFFFFF).
         """
@@ -238,7 +249,7 @@ class Lamp(MeshTarget):
             self.destination, mode, scene, timeout=timeout
         )
 
-    async def read_schedule_part(self, routine_id: int, *, timeout: float = 15.0) -> SchedulePart | None:
+    async def read_schedule_part(self, routine_id: int, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[SchedulePart]:
         """Read one selected schedule routine without reading its companion routine."""
         return await self._mesh.read_schedule_part(
             self.destination, routine_id, timeout=timeout
@@ -248,70 +259,77 @@ class Lamp(MeshTarget):
         """Write a single schedule part, without waiting or continuing a pair."""
         await self._mesh.set_schedule_part(self.destination, part)
 
-    async def read_timer(self, *, timeout: float = 15.0) -> ScheduleRead | None:
+    async def read_timer(self, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[ScheduleRead]:
         """Read-only APK countdown timer (0x35, routine 2), once.
 
-        Returns a single-part ScheduleRead, or None if no matching
-        notification arrives. No schedule writes, retries or clock sync.
+        Result.response contains the single-part ScheduleRead, or None on timeout. No schedule writes, retries or clock sync.
         """
-        return await self._mesh._read_schedule(self.destination, "timer", timeout=timeout)
+        return await self._mesh.read_timer(self.destination, timeout=timeout)
 
-    async def read_program(self, *, timeout: float = 15.0) -> ScheduleRead | None:
-        """Read-only APK time program (0x35, routine 3), once.
+    async def read_program(self, *, slot: int = 1, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[ScheduleRead]:
+        """Read one program slot (0x35, routine 3 or 4).
 
-        Returns one ScheduleRead, or None if no matched reply. A valid
+        Result.response contains one ScheduleRead, or None on timeout. A valid
         reply does not prove that every stored program slot was read.
         This does not create, activate, edit or synchronise a program.
         """
-        return await self._mesh._read_schedule(self.destination, "program", timeout=timeout)
+        return await self._mesh.read_program(self.destination, slot=slot, timeout=timeout)
 
-    async def read_nightlight(self, *, timeout: float = 15.0) -> ScheduleRead | None:
+    async def read_nightlight(self, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[ScheduleRead]:
         """Read-only APK 0x35 routines 5 and (if valid first reply) 6."""
-        return await self._mesh._read_schedule(self.destination, "nightlight", timeout=timeout)
+        return await self._mesh.read_nightlight(self.destination, timeout=timeout)
 
-    async def read_dawn_simulator(self, *, timeout: float = 15.0) -> ScheduleRead | None:
+    async def read_dawn_simulator(self, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[ScheduleRead]:
         """Read-only APK 0x35 routines 7 and (if valid first reply) 8."""
-        return await self._mesh._read_schedule(self.destination, "dawn_simulator", timeout=timeout)
+        return await self._mesh.read_dawn_simulator(self.destination, timeout=timeout)
 
-    async def set_timer(self, settings: ScheduleWritePart, *, timeout: float = 15.0) -> ScheduleWriteResult:
+    async def write_timer(self, settings: ScheduleWritePart) -> None:
+        """Write timer routine 2 without waiting for a device ACK."""
+        await self._mesh.write_timer(self.destination, settings)
+
+    async def set_timer(self, settings: ScheduleWritePart, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[ScheduleWriteResult]:
         """Write exactly one APK 0x33 timer routine 2; possible persistent change.
 
         settings is a ScheduleWritePart (typically from a valid read).
         No automatic timer activation, backup, readback, retry or rollback.
         A positive 0x00 ACK does not prove persistence; check read_timer().
         """
-        return await self._mesh._set_schedule(self.destination, "timer", settings, timeout=timeout)
+        return await self._mesh.set_timer(self.destination, settings, timeout=timeout)
 
-    async def set_program(self, settings: ScheduleWritePart, *, timeout: float = 15.0) -> ScheduleWriteResult:
-        """Write exactly one APK 0x33 program routine 3, no hidden automation.
+    async def write_program(self, settings: ScheduleWritePart, *, slot: int = 1) -> None:
+        """Write one program slot without waiting for a device ACK."""
+        await self._mesh.write_program(self.destination, settings, slot=slot)
+
+    async def set_program(self, settings: ScheduleWritePart, *, slot: int = 1, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[ScheduleWriteResult]:
+        """Write one program slot (0x33, routine 3 or 4) and await its ACK.
 
         settings must be a ScheduleWritePart (for example from a
         valid read_program result). A positive 0x00 ACK is not proof of
         persistence or execution. No retry, backup, readback, time sync,
         or automatic rollback is performed by the library.
         """
-        return await self._mesh._set_schedule(self.destination, "program", settings, timeout=timeout)
+        return await self._mesh.set_program(self.destination, settings, slot=slot, timeout=timeout)
 
-    async def set_nightlight(self, start: ScheduleWritePart, end: ScheduleWritePart, *, timeout: float = 15.0) -> ScheduleWriteResult:
+    async def set_nightlight(self, start: ScheduleWritePart, end: ScheduleWritePart, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[ScheduleWriteResult]:
         """Write APK routines 5/6; ONLY continue on the device's 0x99 reply.
 
         This is a persistent device change. No automatic backup/readback,
         time sync, retry, rollback, or claim of final execution.
         """
-        return await self._mesh._set_schedule(
-            self.destination, "nightlight", start, end, timeout=timeout
+        return await self._mesh.set_nightlight(
+            self.destination, start, end, timeout=timeout
         )
 
-    async def set_dawn_simulator(self, start: ScheduleWritePart, end: ScheduleWritePart, *, timeout: float = 15.0) -> ScheduleWriteResult:
+    async def set_dawn_simulator(self, start: ScheduleWritePart, end: ScheduleWritePart, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[ScheduleWriteResult]:
         """Write APK routines 7/8; MAY change persistent lamp automation."""
-        return await self._mesh._set_schedule(
-            self.destination, "dawn_simulator", start, end, timeout=timeout
+        return await self._mesh.set_dawn_simulator(
+            self.destination, start, end, timeout=timeout
         )
 
-    async def read_presence_simulator(self, *, timeout: float = 15.0) -> PresenceRead | None:
+    async def read_presence_simulator(self, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[PresenceRead]:
         """Read-only APK 0x3C presence simulator, routine 1, once.
 
-        Returns PresenceRead, or None when no matching reply arrives.
+        Result.response contains PresenceRead, or None on timeout.
         No activation, scheduling, retries or clock synchronization.
         """
         return await self._mesh.read_presence_simulator(self.destination, timeout=timeout)
@@ -320,7 +338,7 @@ class Lamp(MeshTarget):
         """Send one 0x3B presence setting without waiting for an ACK."""
         await self._mesh.write_presence_simulator(self.destination, settings)
 
-    async def set_presence_simulator(self, settings: PresenceWritePart, *, timeout: float = 15.0) -> PresenceSetResponse | None:
+    async def set_presence_simulator(self, settings: PresenceWritePart, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[PresenceSetResponse]:
         """One original 0x3B configuration write; no automatic recovery.
 
         settings is PresenceWritePart, usually derived from an explicit
@@ -331,11 +349,11 @@ class Lamp(MeshTarget):
             self.destination, settings, timeout=timeout
         )
 
-    async def read_pir_settings(self, *, timeout: float = 15.0) -> PirSettings | None:
+    async def read_pir_settings(self, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[PirSettings]:
         """Read PIR settings for this lamp; the protocol reply has no device address."""
         return await self._mesh.read_pir_settings(self.destination, timeout=timeout)
 
-    async def read_pir_luminosity_raw(self, *, timeout: float = 15.0) -> int | None:
+    async def read_pir_luminosity_raw(self, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[int]:
         """Read the raw PIR luminosity value (0..255), not lux."""
         return await self._mesh.read_pir_luminosity_raw(self.destination, timeout=timeout)
 
@@ -366,6 +384,14 @@ class Lamp(MeshTarget):
     async def set_dual_zone_color_temperature_kelvin(self, zone: int, kelvin: int) -> None:
         """Set Kelvin color temperature for a selected lamp zone."""
         await self._mesh.set_dual_zone_color_temperature_kelvin(self.destination, zone, kelvin)
+
+    async def set_dual_zone_color_temperature_percent(
+        self, zone: int, percent: int, *, temperature_range_kelvin: tuple[int, int] | None = None,
+    ) -> None:
+        """Set zone warmth 0..100, with optional Kelvin bounds."""
+        await self._mesh.set_dual_zone_color_temperature_percent(
+            self.destination, zone, percent, temperature_range_kelvin=temperature_range_kelvin
+        )
 
     async def set_dual_zone_color_temperature_mired(self, zone: int, mired: int) -> None:
         """Set mired color temperature for a selected lamp zone."""

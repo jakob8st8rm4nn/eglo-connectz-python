@@ -4,6 +4,27 @@ from __future__ import annotations
 
 import math
 import struct
+from enum import Enum
+from typing import Literal
+
+
+class _Unset(Enum):
+    VALUE = 0
+
+
+_UNSET = _Unset.VALUE
+Unset = Literal[_Unset.VALUE]
+
+
+def _flag(value: bool, name: str) -> int:
+    if type(value) is not bool:
+        raise TypeError(f"{name} must be bool")
+    return int(value)
+
+
+def _edit_weekdays(raw: int, mask: int | Unset, repeat: bool | Unset) -> int:
+    return _weekdays_byte(raw & 127 if mask is _UNSET else mask,
+                          bool(raw & 128) if repeat is _UNSET else repeat)
 
 
 def _f32(value: float) -> float:

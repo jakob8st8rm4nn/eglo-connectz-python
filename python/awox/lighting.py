@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from ._numeric import _f32, percentage_to_value
+from colorsys import hsv_to_rgb
+from ._numeric import _f32, percentage_to_value, value_to_percentage
 from .frames import (
     build_control,
     ExtendedCommand,
@@ -13,35 +14,32 @@ from .frames import (
 )
 
 
-DEFAULT_TRANSITION = 200
-MAX_TRANSITION = 0xFFFF * 100
+DEFAULT_TRANSITION_MS = 200
+MAX_TRANSITION_MS = 0xFFFF * 100
 MAX_NATIVE = 254
 MAX_NATIVE_SATURATION = 255
 
 
-def transition_bytes(transition: int = DEFAULT_TRANSITION) -> bytes:
-    """Encode transition in milliseconds, little-endian 100-ms units.
+def transition_bytes(transition_ms: int = DEFAULT_TRANSITION_MS) -> bytes:
+    """Encode transition_ms in milliseconds, little-endian 100-ms units.
 
     Accept integer multiples of 100 ms, including 0 (no requested fade).
     Reject sub-100-ms precision instead of silently rounding. These bytes
     only request a duration; actual hardware timing is not guaranteed.
     """
     if (
-        type(transition) is not int
-        or not 0 <= transition <= MAX_TRANSITION
-        or transition % 100
+        type(transition_ms) is not int
+        or not 0 <= transition_ms <= MAX_TRANSITION_MS
+        or transition_ms % 100
     ):
         raise ValueError(
-            "transition must be an integer number of milliseconds from 0 to "
+            "transition_ms must be an integer number of milliseconds from 0 to "
             "6553500, divisible by 100"
         )
-    return (transition // 100).to_bytes(2, "little")
+    return (transition_ms // 100).to_bytes(2, "little")
 
 
-# Ranges observed/documented for the modern device profile, NOT guarantees
-# for all AwoX firmware or models.
-# The tested EGLO lamp normalizes native brightness 0 to 1;
-# expose the effective native range 1..255 in the public API.
+# Public native brightness range for immediate lighting commands.
 MIN_BRIGHTNESS_NATIVE = 1
 MAX_BRIGHTNESS_NATIVE = 255
 # The original app uses 2..254 for its 0..100% slider conversion.
@@ -66,6 +64,11 @@ def _scene_payload(index: int, save: bool) -> bytes:
     return bytes((0x04 if save else 0x05, 0, 0, index))
 
 
+def hs_to_native(hue_degrees: float, saturation_percent: float) -> tuple[int, int]:
+    """Encode hue and saturation using the same units as set_hs()."""
+    return hsv_to_native(hue_degrees, saturation_percent / 100)
+
+
 def hsv_to_native(hue: float, saturation: float) -> tuple[int, int]:
     """i9.x.c: Android HSV floats -> native hue/saturation, with float32 truncation.
 
@@ -83,15 +86,15 @@ def hsv_to_native(hue: float, saturation: float) -> tuple[int, int]:
 
 
 def brightness_payload_native(
-    level: int, *, transition: int = DEFAULT_TRANSITION
+    level: int, *, transition_ms: int = DEFAULT_TRANSITION_MS
 ) -> bytes:
-    """Encode brightness with transition in milliseconds (default 200 ms)."""
+    """Encode brightness with transition_ms in milliseconds (default 200 ms)."""
     if (
         type(level) is not int
         or not MIN_BRIGHTNESS_NATIVE <= level <= MAX_BRIGHTNESS_NATIVE
     ):
         raise ValueError("native brightness level must be an integer from 1 to 255")
-    return bytes((0x04, level)) + transition_bytes(transition) + bytes(3)
+    return bytes((0x04, level)) + transition_bytes(transition_ms) + bytes(3)
 
 
 def brightness_native_from_percent(percent: int) -> int:
@@ -108,12 +111,12 @@ def brightness_native_from_percent(percent: int) -> int:
 
 
 def temperature_payload_mired(
-    mired: int, *, transition: int = DEFAULT_TRANSITION
+    mired: int, *, transition_ms: int = DEFAULT_TRANSITION_MS
 ) -> bytes:
-    """Encode white temperature; transition is in milliseconds (default 200)."""
+    """Encode white temperature; transition_ms is in milliseconds (default 200)."""
     if type(mired) is not int or not MIN_MIREDS <= mired <= MAX_MIREDS:
         raise ValueError("white temperature must be an integer from 153 to 454 mired")
-    return b"\x0a" + mired.to_bytes(2, "little") + transition_bytes(transition)
+    return b"\x0a" + mired.to_bytes(2, "little") + transition_bytes(transition_ms)
 
 
 def mired_from_kelvin(kelvin: int) -> int:
@@ -137,19 +140,76 @@ def mired_from_kelvin(kelvin: int) -> int:
     return mired
 
 
+def _temperature_bounds(temperature_range_kelvin: tuple[int, int] | None) -> tuple[int, int]:
+    if temperature_range_kelvin is None:
+        return MIN_MIREDS, MAX_MIREDS
+    warm, cold = temperature_range_kelvin
+    maximum, minimum = mired_from_kelvin(warm), mired_from_kelvin(cold)
+    if warm >= cold or minimum >= maximum:
+        raise ValueError("temperature range must be increasing in Kelvin and span distinct mired values")
+    return minimum, maximum
+
+
+def mired_from_percent(
+    percent: int, *, temperature_range_kelvin: tuple[int, int] | None = None
+) -> int:
+    """Convert warmth 0..100 to mired, using the APK range by default.
+
+    An explicit (warmest, coldest) Kelvin range must lie within the
+    supported protocol range. No model discovery or clamping is performed.
+    """
+    return _mired_from_percent(percent, temperature_range_kelvin)
+
+
+def _mired_from_percent(
+    percent: int, temperature_range_kelvin: tuple[int, int] | None,
+    *, error_message: str = "percent must be 0..100",
+) -> int:
+    if type(percent) is not int or not 0 <= percent <= 100:
+        raise ValueError(error_message)
+    return percentage_to_value(percent, *_temperature_bounds(temperature_range_kelvin))
+
+
+def percent_from_mired(
+    mired: int, *, temperature_range_kelvin: tuple[int, int] | None = None
+) -> int:
+    """Return the rounded warmth percentage, clipped to the selected scale."""
+    if type(mired) is not int or not MIN_MIREDS <= mired <= MAX_MIREDS:
+        raise ValueError("white temperature must be an integer from 153 to 454 mired")
+    return value_to_percentage(mired, *_temperature_bounds(temperature_range_kelvin))
+
+
+def _kelvin_from_mired(mired: int | None) -> int | None:
+    return round(1_000_000 / mired) if mired is not None and mired > 0 else None
+
+
+def _hs_from_native(hue: int, saturation: int) -> tuple[float, float] | None:
+    if not 0 <= hue <= MAX_NATIVE or not 0 <= saturation <= MAX_NATIVE_SATURATION:
+        return None
+    return (hue * 360.0 / MAX_NATIVE) % 360.0, min(MAX_NATIVE, saturation) * 100.0 / MAX_NATIVE
+
+
+def _rgb_from_hs(hs: tuple[float, float] | None) -> tuple[int, int, int] | None:
+    if hs is None:
+        return None
+    hue, saturation = hs
+    red, green, blue = hsv_to_rgb(hue / 360.0, saturation / 100.0, 1.0)
+    return int(red * 255 + 0.5), int(green * 255 + 0.5), int(blue * 255 + 0.5)
+
+
 def build_brightness_native(
     session_key: bytes,
     mesh_id: int,
     level: int,
     *,
-    transition: int = DEFAULT_TRANSITION,
+    transition_ms: int = DEFAULT_TRANSITION_MS,
 ) -> bytes:
-    """Create encrypted brightness command; transition in milliseconds."""
+    """Create encrypted brightness command; transition_ms in milliseconds."""
     return build_control(
         session_key,
         mesh_id,
         (0x08, 0x00),
-        brightness_payload_native(level, transition=transition),
+        brightness_payload_native(level, transition_ms=transition_ms),
     )
 
 
@@ -158,14 +218,14 @@ def build_brightness_percent(
     mesh_id: int,
     percent: int,
     *,
-    transition: int = DEFAULT_TRANSITION,
+    transition_ms: int = DEFAULT_TRANSITION_MS,
 ) -> bytes:
     """Build one brightness frame using the existing 0..100% conversion."""
     return build_brightness_native(
         session_key,
         mesh_id,
         brightness_native_from_percent(percent),
-        transition=transition,
+        transition_ms=transition_ms,
     )
 
 
@@ -174,14 +234,14 @@ def build_temperature_mired(
     mesh_id: int,
     mired: int,
     *,
-    transition: int = DEFAULT_TRANSITION,
+    transition_ms: int = DEFAULT_TRANSITION_MS,
 ) -> bytes:
-    """Create encrypted white-temperature command; transition in milliseconds."""
+    """Create encrypted white-temperature command; transition_ms in milliseconds."""
     return build_control(
         session_key,
         mesh_id,
         (0x00, 0x03),
-        temperature_payload_mired(mired, transition=transition),
+        temperature_payload_mired(mired, transition_ms=transition_ms),
     )
 
 
@@ -190,23 +250,36 @@ def build_temperature_kelvin(
     mesh_id: int,
     kelvin: int,
     *,
-    transition: int = DEFAULT_TRANSITION,
+    transition_ms: int = DEFAULT_TRANSITION_MS,
 ) -> bytes:
     """Build one white-temperature frame after converting Kelvin to mired."""
     return build_temperature_mired(
-        session_key, mesh_id, mired_from_kelvin(kelvin), transition=transition
+        session_key, mesh_id, mired_from_kelvin(kelvin), transition_ms=transition_ms
+    )
+
+
+def build_temperature_percent(
+    session_key: bytes, mesh_id: int, percent: int, *,
+    temperature_range_kelvin: tuple[int, int] | None = None,
+    transition_ms: int = DEFAULT_TRANSITION_MS,
+) -> bytes:
+    """Build a white-temperature frame using the selected warmth scale."""
+    return build_temperature_mired(
+        session_key, mesh_id,
+        mired_from_percent(percent, temperature_range_kelvin=temperature_range_kelvin),
+        transition_ms=transition_ms,
     )
 
 
 def color_payload_native(
-    hue: int, saturation: int, *, transition: int = DEFAULT_TRANSITION
+    hue: int, saturation: int, *, transition_ms: int = DEFAULT_TRANSITION_MS
 ) -> bytes:
-    """Encode native HSV; transition in milliseconds (default 200)."""
+    """Encode native HSV; transition_ms in milliseconds (default 200)."""
     if type(hue) is not int or not (0 <= hue <= MAX_NATIVE):
         raise ValueError("native hue must be an integer from 0 to 254")
     if type(saturation) is not int or not (0 <= saturation <= MAX_NATIVE_SATURATION):
         raise ValueError("native saturation must be an integer from 0 to 255")
-    return bytes((0x06, hue, saturation)) + transition_bytes(transition)
+    return bytes((0x06, hue, saturation)) + transition_bytes(transition_ms)
 
 
 def rgb_to_native(r: int, g: int, b: int) -> tuple[int, int]:
@@ -252,14 +325,14 @@ def build_color_native(
     hue: int,
     saturation: int,
     *,
-    transition: int = DEFAULT_TRANSITION,
+    transition_ms: int = DEFAULT_TRANSITION_MS,
 ) -> bytes:
-    """Build one colour command, transition in milliseconds; no I/O."""
+    """Build one colour command, transition_ms in milliseconds; no I/O."""
     return build_control(
         session_key,
         mesh_id,
         (0x00, 0x03),
-        color_payload_native(hue, saturation, transition=transition),
+        color_payload_native(hue, saturation, transition_ms=transition_ms),
     )
 
 
@@ -270,12 +343,12 @@ def build_color_rgb(
     g: int,
     b: int,
     *,
-    transition: int = DEFAULT_TRANSITION,
+    transition_ms: int = DEFAULT_TRANSITION_MS,
 ) -> bytes:
     """Build an APK-style RGB colour frame; brightness is not sent."""
     hue, saturation = rgb_to_native(r, g, b)
     return build_color_native(
-        session_key, mesh_id, hue, saturation, transition=transition
+        session_key, mesh_id, hue, saturation, transition_ms=transition_ms
     )
 
 
@@ -389,11 +462,16 @@ def dual_zone_color_native(
 def dual_zone_temperature_mired(
     destination: int, zone: int, mired: int
 ) -> ExtendedCommand:
-    """Dual-zone white temperature using 153..454 mired, no percentage API."""
+    """Dual-zone white temperature using 153..454 mired directly."""
     if type(zone) is not int or not 0 <= zone <= 255:
         raise ValueError("zone must be a byte")
-    if type(mired) is not int or not 153 <= mired <= 454:
+    if type(mired) is not int or not MIN_MIREDS <= mired <= MAX_MIREDS:
         raise ValueError("dual-zone temperature must be 153..454 mired")
+    return _dual_zone_temperature_frame(destination, zone, mired)
+
+
+def _dual_zone_temperature_frame(destination: int, zone: int, mired: int) -> ExtendedCommand:
+    """Build the frame from already validated zone and temperature values."""
     return _dual_zone(
         destination, b"!" + bytes((zone,)) + mired.to_bytes(2, "little") + b"\x00\x02"
     )
@@ -410,17 +488,18 @@ def dual_zone_color(
     return dual_zone_color_native(destination, zone, hue, saturation)
 
 
-def dual_zone_temperature(destination: int, zone: int, percent: int) -> ExtendedCommand:
+def dual_zone_temperature(
+    destination: int, zone: int, percent: int, *,
+    temperature_range_kelvin: tuple[int, int] | None = None,
+) -> ExtendedCommand:
     """Encode the original percentage-based dual-zone temperature frame.
 
-    This legacy encoder is not a public set_* percentage convenience method.
+    The default uses the original APK range.
     """
     if type(zone) is not int or not 0 <= zone <= 255:
         raise ValueError("zone must be a byte")
-    if type(percent) is not int or not 0 <= percent <= 100:
-        raise ValueError("percent must be 0..100")
-    return dual_zone_temperature_mired(
-        destination, zone, percentage_to_value(percent, 153, 454)
+    return _dual_zone_temperature_frame(
+        destination, zone, mired_from_percent(percent, temperature_range_kelvin=temperature_range_kelvin)
     )
 
 
@@ -438,15 +517,17 @@ def native_scene(destination: int, index: int, *, save: bool) -> ExtendedCommand
 
 
 def set(
-    destination: int, property_name: str, value, *, transition: int = DEFAULT_TRANSITION
+    destination: int, property_name: str, value, *, transition_ms: int = DEFAULT_TRANSITION_MS
 ) -> ExtendedCommand:
-    """Encode an immediate property write; transition in milliseconds.
+    """Encode an immediate property write; transition_ms in milliseconds.
 
-    `power_state` has no transition; leave it at the default for that command.
+    `power_state` has no transition_ms; leave it at the default for that command.
+    The legacy percentage properties clamp integer inputs to 0..100, unlike
+    the strict typed percentage setters and conversion helpers.
     """
     if property_name == "power_state":
-        if transition != DEFAULT_TRANSITION:
-            raise ValueError("power_state has no transition field")
+        if transition_ms != DEFAULT_TRANSITION_MS:
+            raise ValueError("power_state has no transition_ms field")
         if not isinstance(value, int) or value not in (0, 1):
             raise ValueError("power state must be 0 or 1")
         return control(destination, b"\x00\x06", bytes((value,)))
@@ -456,15 +537,15 @@ def set(
         return control(
             destination,
             b"\x00\x08",
-            brightness_payload_native(level, transition=transition),
+            brightness_payload_native(level, transition_ms=transition_ms),
         )
     if property_name == "white_temperature":
 
-        temperature = percentage_to_value(value, 153, 454)
+        temperature = percentage_to_value(value, MIN_MIREDS, MAX_MIREDS)
         return control(
             destination,
             b"\x03\x00",
-            temperature_payload_mired(temperature, transition=transition),
+            temperature_payload_mired(temperature, transition_ms=transition_ms),
         )
     raise ValueError(
         "unimplemented extended property; color_hsv accepts explicit native HSV input"
@@ -476,13 +557,13 @@ def color_hsv(
     hue: float,
     saturation: float,
     *,
-    transition: int = DEFAULT_TRANSITION,
+    transition_ms: int = DEFAULT_TRANSITION_MS,
 ) -> ExtendedCommand:
-    """i9.x.c, with transition in milliseconds (default 200)."""
+    """i9.x.c, with transition_ms in milliseconds (default 200)."""
 
     native_hue, native_saturation = hsv_to_native(hue, saturation)
     return control(
         destination,
         b"\x03\x00",
-        color_payload_native(native_hue, native_saturation, transition=transition),
+        color_payload_native(native_hue, native_saturation, transition_ms=transition_ms),
     )

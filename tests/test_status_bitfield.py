@@ -5,7 +5,7 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from vector_adapter import ExtendedNotification
-from awox.status import StatusStore, parse_lamp_status, parse_status_variant
+from awox.status import StatusStore, parse_status_variant
 
 MESH_ID = 0x9CDD
 LAMP_MAC = "02:00:38:33:44:B8"
@@ -30,7 +30,8 @@ class StatusBitsTest(unittest.TestCase):
         for mode, on, color in ((0x00, False, False), (0x01, True, False),
                                 (0x02, False, True), (0x03, True, True)):
             with self.subTest(mode=hex(mode)):
-                result = parse_lamp_status(status_packet(mode), received_at=7.5)
+                with patch("awox.status.time.monotonic", return_value=7.5):
+                    result = StatusStore({MESH_ID: LAMP_MAC}).update(status_packet(mode))
                 self.assertIsNotNone(result)
                 self.assertEqual(result.mode, mode)
                 self.assertIs(result.is_on, on)
@@ -48,7 +49,7 @@ class StatusBitsTest(unittest.TestCase):
                 payload = packet.payload[:11] + bytes((value,)) + packet.payload[12:]
                 observation = ExtendedNotification(0x80, "mesh_status_raw", payload, payload)
                 raw = parse_status_variant(observation)
-                lamp = parse_lamp_status(observation)
+                lamp = StatusStore({MESH_ID: LAMP_MAC}).update(observation)
                 self.assertEqual(raw.field11_raw, value)
                 self.assertTrue(lamp.is_on)
                 self.assertEqual(lamp.white_temperature_mired, 333)
@@ -79,7 +80,7 @@ class StatusBitsTest(unittest.TestCase):
                     self.assertEqual(changed, accepted)
 
     def test_lamp_status_exposes_converted_units_without_losing_raw_values(self):
-        white = parse_lamp_status(status_packet(0x01, temperature=333))
+        white = StatusStore({MESH_ID: LAMP_MAC}).update(status_packet(0x01, temperature=333))
         self.assertEqual(white.brightness_raw, 138)
         self.assertEqual(white.brightness_percent, 54)
         self.assertEqual(white.white_temperature_mired, 333)
@@ -90,9 +91,9 @@ class StatusBitsTest(unittest.TestCase):
         for level, expected in ((0, 0), (1, 0), (2, 0), (128, 50), (254, 100), (255, 100)):
             with self.subTest(level=level):
                 self.assertEqual(replace(white, brightness_raw=level).brightness_percent, expected)
-        self.assertIsNone(parse_lamp_status(status_packet(0x01, temperature=0xFFFF)).color_temperature_kelvin)
+        self.assertIsNone(StatusStore({MESH_ID: LAMP_MAC}).update(status_packet(0x01, temperature=0xFFFF)).color_temperature_kelvin)
 
-        color = parse_lamp_status(status_packet(0x03, hue=254, saturation=255))
+        color = StatusStore({MESH_ID: LAMP_MAC}).update(status_packet(0x03, hue=254, saturation=255))
         self.assertEqual(color.hs_raw, (254, 255))
         self.assertEqual(color.hs, (0.0, 100.0))
         self.assertEqual(color.rgb, (255, 0, 0))
@@ -103,7 +104,7 @@ class StatusBitsTest(unittest.TestCase):
         self.assertIsNone(replace(color, hs_raw=(255, 255)).rgb)
 
     def test_off_white_can_retain_temperature(self):
-        result = parse_lamp_status(status_packet(0x00, temperature=333))
+        result = StatusStore({MESH_ID: LAMP_MAC}).update(status_packet(0x00, temperature=333))
         self.assertIsNotNone(result)
         self.assertFalse(result.is_on)
         self.assertEqual(result.white_temperature_mired, 333)
@@ -114,7 +115,7 @@ class StatusBitsTest(unittest.TestCase):
             for base in (0x00, 0x01, 0x02, 0x03):
                 mode = base | flags
                 with self.subTest(mode=hex(mode)):
-                    result = parse_lamp_status(status_packet(mode))
+                    result = StatusStore({MESH_ID: LAMP_MAC}).update(status_packet(mode))
                     self.assertIsNotNone(result)
                     self.assertEqual(result.mode, mode)
                     self.assertIs(result.is_on, bool(base & 1))
@@ -127,7 +128,7 @@ class StatusBitsTest(unittest.TestCase):
     def test_unknown_mode_bits_are_preserved_and_known_bits_used(self):
         for mode in (0x08, 0x20, 0x80, 0xFF):
             with self.subTest(mode=hex(mode)):
-                result = parse_lamp_status(status_packet(mode))
+                result = StatusStore({MESH_ID: LAMP_MAC}).update(status_packet(mode))
                 self.assertIsNotNone(result)
                 self.assertEqual(result.mode, mode)
                 self.assertEqual(result.mode & ~0x17, mode & ~0x17)
@@ -144,7 +145,7 @@ class StatusBitsTest(unittest.TestCase):
         for opcode in (0x80, 0x82):
             for temperature in (0, 152, 455, 0xFFFF):
                 with self.subTest(opcode=hex(opcode), temperature=temperature):
-                    result = parse_lamp_status(status_packet(
+                    result = StatusStore({MESH_ID: LAMP_MAC}).update(status_packet(
                         0x01, temperature=temperature, opcode=opcode))
                     self.assertIsNotNone(result)
                     self.assertTrue(result.is_on)
@@ -155,9 +156,9 @@ class StatusBitsTest(unittest.TestCase):
                                      temperature.to_bytes(2, 'little'))
         for temperature in (153, 454):
             with self.subTest(temperature=temperature):
-                result = parse_lamp_status(status_packet(0x01, temperature=temperature))
+                result = StatusStore({MESH_ID: LAMP_MAC}).update(status_packet(0x01, temperature=temperature))
                 self.assertEqual(result.white_temperature_mired, temperature)
-        self.assertIsNone(parse_lamp_status(status_packet(0x00)).white_temperature_mired)
+        self.assertIsNone(StatusStore({MESH_ID: LAMP_MAC}).update(status_packet(0x00)).white_temperature_mired)
 
     def test_store_keeps_unusual_values_and_new_unknown_flags_as_changes(self):
         events = []

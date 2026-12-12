@@ -35,7 +35,7 @@ async def main():
             lamp = mesh.lamp(MESH_ID)
             existing = await lamp.read_mesh_groups(timeout=15)
             print("Current mesh groups:", existing)
-            if existing is None:
+            if not existing.success:
                 print("No group response; nothing was written.")
                 return
 
@@ -45,7 +45,7 @@ async def main():
             print("Set mesh groups response:", response)
             readback = await lamp.read_mesh_groups(timeout=15)
             print("Mesh groups after writing:", readback)
-            if readback is None or GROUP_DESTINATION not in readback.group_addresses:
+            if not readback.success or readback.response is None or GROUP_DESTINATION not in readback.response.group_addresses:
                 print("Requested membership not observed; group control skipped.")
                 return
 

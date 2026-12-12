@@ -25,7 +25,7 @@ Install the distribution as `eglo-connectz-python` and import it as `awox`.
 
 ## First connection
 
-[Getting started](documentation/GETTING_STARTED.md) shows how to query a lamp
+[Getting started](docs/GETTING_STARTED.md) shows how to query a lamp
 over a local Linux adapter or an ESPHome proxy. For ESPHome, you can also run
 [Example 06](examples/app_06_read_status.py).
 
@@ -35,21 +35,26 @@ After opening a session, a typical interaction looks like this:
 lamp = mesh.lamp(mesh_id)
 await lamp.set_power(True)
 await lamp.set_brightness_percent(50)
-status = await lamp.read_status()
+result = await lamp.read_status()
+if result.success:
+    print(result.response)
 ```
 
 The first two calls send one command each. The third actively requests a
 device report. A successful Bluetooth write confirms the GATT operation.
-A status report describes the observed device state. To receive acknowledgements
+A status report describes the observed device state. Response-waiting
+methods return `Result` with `success` and `response`; timeouts return a
+failed result, not a bare `None`. `bool(result)` reflects `result.success`,
+not whether a diagnostic response exists. To receive acknowledgements
 for commands that provide them, use the methods described in the Python API.
 
 ## Documentation
 
-- [Getting started](documentation/GETTING_STARTED.md) — settings, discovery and first connection
+- [Getting started](docs/GETTING_STARTED.md) — settings, discovery and first connection
 - [Examples](examples/README.md) — 29 standalone scripts by task
-- [Python API](documentation/PYTHON_API.md) — sessions, commands, replies and timeouts
-- [Command reference](documentation/COMMAND_REFERENCE.md) — arguments and results
-- [Documentation index](documentation/README.md) — provisioning, device models, architecture and testing
+- [Python API](docs/PYTHON_API.md) — sessions, commands, replies and timeouts
+- [Command reference](docs/COMMAND_REFERENCE.md) — arguments and results
+- [Documentation index](docs/README.md) — provisioning, device models, architecture and testing
 
 The library sends commands and exposes replies. Applications decide when to
 send another command, how to verify an outcome and whether to retry.
@@ -57,7 +62,7 @@ send another command, how to verify an outcome and whether to retry.
 ## Development
 
 Run the offline suite with `python -m pytest -q` after installing the package
-and pytest. See [Offline testing](documentation/TESTING.md) and
+and pytest. See [Offline testing](docs/TESTING.md) and
 [Contributing](CONTRIBUTING.md) for details. See [Security](SECURITY.md) for
 handling credentials and sharing example output.
 
