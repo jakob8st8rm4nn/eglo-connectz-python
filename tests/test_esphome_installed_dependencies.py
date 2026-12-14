@@ -12,7 +12,7 @@ from _bleak_test_support import seed_client
 import unittest
 from importlib.metadata import version
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 
 @unittest.skipUnless(
@@ -77,8 +77,9 @@ class InstalledESPHomeInterfaces(unittest.TestCase):
                 api_version=None, title="Offline test", disconnect_callbacks=set(),
             ),
         )
-        # Seed the wrapper's connected state without registering a global manager.
-        wrapper = HaBleakClientWrapper.__new__(HaBleakClientWrapper)
+        # Initialize wrapper state without registering a global manager.
+        with patch("habluetooth.wrappers.get_manager", return_value=Mock()):
+            wrapper = HaBleakClientWrapper(device)
         wrapper._backend = backend
         wrapper._connected_scanner = scanner
         wrapper._connected_device = device
