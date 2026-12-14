@@ -549,6 +549,60 @@ An explicit color/temperature edit selects the appropriate color/white mode;
 other bits remain unchanged. Brightness or power-only edits preserve the existing
 mode. Conflicting formats and invalid inputs are rejected.
 
+### Comparing configuration readbacks
+
+`ScheduleWritePart.matches(readback)` accepts a decoded `SchedulePart` or a
+complete `ScheduleRead`. `PresenceWritePart.matches(readback)` accepts a
+`PresenceRead`. Both return a boolean and perform no I/O. Use a readback from
+the intended lamp immediately after writing, regardless of the write ACK:
+
+```python
+write = await lamp.set_timer(settings)
+readback = await lamp.read_timer()
+configuration_matches = readback.success and settings.matches(readback.response)
+```
+
+The ACK result remains unchanged. A match means that the observed settings
+satisfy the comparison rules; it does not prove that the preceding write
+caused the state or that a future light action will execute.
+
+For paired routines, compare both submitted parts with the complete read:
+
+```python
+write = await lamp.set_nightlight(start, end)
+readback = await lamp.read_nightlight()
+configuration_matches = (
+    readback.success
+    and start.matches(readback.response)
+    and end.matches(readback.response)
+)
+```
+
+Passing a `SchedulePart` directly checks only that part; passing a
+`ScheduleRead` requires the entire expected read to be complete and selects
+its corresponding routine ID. A missing, negative or mismatched routine
+response does not match. Compare `Result.success` separately when inspecting
+read results; `matches()` accepts decoded responses, not `Result` objects.
+
+The comparison is exact on native configuration bytes, including light fields,
+unknown bits, enable flags and weekday masks, with these limited exceptions:
+
+- Transfer counters are not configuration fields and are ignored.
+- Timer writes force relative-time mode bits to zero. A disabled timer must
+  report exactly the submitted duration. An enabled timer may report the
+  submitted duration or one minute less, with a minimum reported value of
+  one minute. Firmware may report exact multiples of 256 minutes with the
+  low byte set to 1, so a submitted 256 minutes also accepts 257 for an
+  enabled timer. An active readback with zero minutes does not match.
+- Clock-mode programs (routine 3 or 4) may read back with clock-hour bit 6
+  cleared if it was set in the submitted bytes. Unexpected setting of that
+  bit and changes to other unknown bits are not accepted.
+
+An occurrence or day rollover between writing and reading can change the
+enable flag or weekdays and therefore produce a non-match. Delayed readbacks
+or clock corrections may also produce a non-match. The helper does not retry,
+normalize other settings, or interpret a change as successful execution.
+
 ### Temperature and color conversion
 
 ```python
@@ -608,6 +662,44 @@ unknown scene layouts are rejected, and an inactive scene must not be inferred
 from unrelated bytes. Power/candle flags and the routine FF brightness sentinel
 are not accepted as editable power-cut parameters. Power-cut color truncation
 is retained. For new scenes use the existing builders.
+
+### Power-cut and PIR configuration comparisons
+
+After a power-cut write, read the configuration explicitly and compare the
+requested mode and, for scene mode, the same four encoded scene bytes:
+
+```python
+result = await lamp.read_power_cut_mode()
+if result.success and result.response is not None:
+    print(result.response.matches("previous"))
+    # For a scene write: result.response.matches("scene", scene)
+```
+
+`PowerCutConfiguration.matches(mode, scene=None)` compares the mode alone for
+`on` and `previous`, and additionally all four native scene bytes for `scene`.
+A scene argument is only valid for scene mode. Unknown modes do not match.
+
+```python
+await lamp.set_pir_settings(settings)  # PirSettings
+result = await lamp.read_pir_settings()
+print(result.success and settings.matches(result.response))
+```
+
+`PirSettings.matches(readback)` compares the nine bytes produced by the
+existing encoder with the original nine bytes in `readback.raw_settings`.
+Decoded PIR fields can lose information (rounding, unknown bits and sequence
+values), so the readback is not re-encoded. `raw_settings` is `None` for a
+newly constructed instance or one edited with `dataclasses.replace()`;
+those instances cannot serve as readbacks. The field is read-only and does
+not affect dataclass equality. Encoding continues to use the existing field
+values, not `raw_settings`.
+
+Both comparisons are pure, return a boolean and do not send commands, wait
+for ACKs, retry or change the configuration. Check read success separately
+and ensure the readback belongs to the intended device. The unaddressed PIR
+write and reply do not establish device identity. A match confirms only the
+compared configuration, not that a particular write caused it or that a
+future light action will occur.
 
 ### Schedule read and edit semantics
 

@@ -269,6 +269,8 @@ Missing or expired observations return `None`. Use
 
 ## power_cut
 
+`PowerCutConfiguration.matches(mode, scene=None)` compares the requested mode and, for scene mode, the four native scene bytes.
+
 | Function | Meaning |
 | --- | --- |
 | `parse_power_cut_get_mode(decrypted_response: 'bytes') -> 'PowerCutConfiguration'` | Parse a full decrypted 0x43 packet as the Android settings listener does. |
@@ -302,6 +304,8 @@ paired writes. See [model-specific protocol features](DEVICE_FEATURES.md).
 
 ## schedule
 
+`ScheduleWritePart.matches(readback)` compares an immediate decoded readback. For paired routines, compare both parts. Disabled timers require an exact duration. Active timers allow the immediate readback tolerances described in [the Python API](PYTHON_API.md#comparing-configuration-readbacks).
+
 | Function | Meaning |
 | --- | --- |
 | `schedule_end_weekdays_mask(weekdays_mask, start_time, end_time)` | Return the seven-bit end mask for a finite window, rotating one day forward when the end time precedes the start. Pure helper; no I/O. |
@@ -312,6 +316,8 @@ paired writes. See [model-specific protocol features](DEVICE_FEATURES.md).
 
 ## presence
 
+`PresenceWritePart.matches(readback)` compares a valid decoded readback while ignoring transfer counters.
+
 | Function | Meaning |
 | --- | --- |
 | `parse_presence_read(decrypted_response: 'bytes') -> 'PresenceRead'` | Parse full 0x3C frame after ATT decryption (opcode included). |
@@ -320,6 +326,8 @@ paired writes. See [model-specific protocol features](DEVICE_FEATURES.md).
 | `presence_set(destination: 'int', settings) -> 'ExtendedCommand'` | APK i9.p / j9.p: 3B + addressLE16 + 14 presence bytes. |
 
 ## pir
+
+`PirSettings.matches(readback)` compares the encoded settings with the nine original readback bytes in `raw_settings`.
 
 | Function | Meaning |
 | --- | --- |

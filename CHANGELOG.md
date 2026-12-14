@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.5.0] - 2026-12-14
+
+- Add pure `matches()` comparisons for schedule, presence, power-cut and PIR settings.
+- Compare active timer durations with a one-minute countdown tolerance and the firmware's low-byte normalization at multiples of 256 minutes.
+- Preserve the original nine PIR readback bytes in `PirSettings.raw_settings`.
+
 ## [1.4.0] - 2026-12-13
 
 - Read and write both time-program slots through the program API.

@@ -295,7 +295,7 @@ After power return, stored configuration, routine activation, usable device time
 
 ## Configuration replies and light status
 
-A positive `set_*` result reports a matching protocol acknowledgement. Send-only `write_*` operations return after the GATT write. Neither is equivalent to reading the current stored configuration. A missing reply leaves the result unconfirmed; delayed acknowledgements carry no transaction ID.
+A positive `set_*` result reports a matching protocol acknowledgement. Send-only `write_*` operations return after the GATT write. Neither is equivalent to reading the current stored configuration. A negative acknowledgement does not establish that the submitted settings are absent. A missing reply leaves the result unconfirmed; delayed acknowledgements carry no transaction ID.
 
 A valid disabled configuration is distinct from an unsuccessful read. With `Result[T]`, check `success` and inspect `response` for available data, including partial responses and device errors.
 
@@ -303,4 +303,4 @@ Use `from_read()` and `with_changes()` to preserve fields not specified in an ed
 
 Light status reports the current light state rather than routine configuration or future execution. The device can change a routine's enabled flag or weekday mask without sending a corresponding configuration notification. Read the routine to retrieve its current settings.
 
-See [Python API](PYTHON_API.md#immutable-configuration-editing) for configuration editing and [Command reference](COMMAND_REFERENCE.md) for method signatures.
+See [Python API](PYTHON_API.md#immutable-configuration-editing) for configuration editing, [comparing configuration readbacks](PYTHON_API.md#comparing-configuration-readbacks) for `matches()`, and [Command reference](COMMAND_REFERENCE.md) for method signatures.

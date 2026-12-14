@@ -10,6 +10,9 @@ from ._numeric import _UNSET, Unset, _integer
 from .lighting import rgb_to_native, hsv_to_native
 
 
+_POWER_CUT_MODES = {"on": 0, "previous": 1, "scene": 2}
+
+
 def power_cut_white_scene(
     brightness_percent: int, temperature_percent: int | Unset = _UNSET, *,
     temperature_kelvin: int | Unset = _UNSET,
@@ -100,6 +103,24 @@ class PowerCutConfiguration:
     scene_kind: str | None
     mesh_id: int | None = None
     raw_response: bytes = b""
+
+    def matches(self, mode: str, scene: bytes | None = None) -> bool:
+        """Compare a requested mode and active scene with this readback, without I/O.
+
+        Inactive scene bytes do not participate in on/previous comparisons.
+        Scene mode compares all four native bytes; invalid inputs do not match.
+        The caller must check the read result and device association separately.
+        """
+        if (not isinstance(mode, str) or mode not in _POWER_CUT_MODES
+                or self.mode != mode or self.mode_code != _POWER_CUT_MODES[mode]):
+            return False
+        if mode != "scene":
+            return scene is None
+        try:
+            _validate_scene(scene)
+        except ValueError:
+            return False
+        return self.scene_bytes == scene
 
     @property
     def scene_settings(self) -> LightSettings | None:
@@ -204,12 +225,11 @@ def power_cut_set_mode(
     or power_cut_scene_with_changes().
     No BLE action or state confirmation is performed here.
     """
-    modes = {"on": 0, "previous": 1, "scene": 2}
-    if not isinstance(mode, str) or mode not in modes:
+    if not isinstance(mode, str) or mode not in _POWER_CUT_MODES:
         raise ValueError("power-cut mode must be on, previous, or scene")
     if mode == "scene":
         _validate_scene(scene)
     elif scene is not None:
         raise ValueError("scene bytes are only valid with scene mode")
-    data = (scene if scene is not None else bytes(4)) + bytes((modes[mode],))
+    data = (scene if scene is not None else bytes(4)) + bytes((_POWER_CUT_MODES[mode],))
     return addressed_query(destination, 0x42, data)

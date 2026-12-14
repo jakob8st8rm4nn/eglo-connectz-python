@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from ._numeric import _f32, percentage_to_value, value_to_percentage
 
@@ -118,6 +118,8 @@ class PirSettings:
     """PIR configuration fields and original uninterpreted high flag bits.
 
     encode() and decode() operate on bytes without device communication.
+    raw_settings preserves the nine bytes of a decoded readback, or is None
+    for a newly constructed or edited instance. It does not affect equality.
     """
     nightlight: SceneConfig
     motion: SceneConfig
@@ -127,6 +129,7 @@ class PirSettings:
     nightlight_enabled: bool
     luminosity_threshold: int
     reserved_flags_raw: int = 0  # C8 high bits 5..7, unclassified in APK
+    raw_settings: bytes | None = field(default=None, init=False, repr=False, compare=False)
 
     def encode(self) -> bytes:
         """Encode as the APK does; not a lossless backup/restore operation."""
@@ -167,12 +170,26 @@ class PirSettings:
             )
         )
 
+    def matches(self, readback: PirSettings | None) -> bool:
+        """Compare encoded write settings against the original nine read bytes.
+
+        Do not re-encode the readback: decoding can lose information. A missing
+        or unencodable configuration does not match. No I/O is performed;
+        callers must verify read success and device association separately.
+        """
+        if not isinstance(readback, PirSettings) or readback.raw_settings is None:
+            return False
+        try:
+            return self.encode() == readback.raw_settings
+        except (ValueError, TypeError):
+            return False
+
     @classmethod
     def decode(cls, data: bytes) -> "PirSettings":
         """Decode the PIR settings payload into a PirSettings instance."""
         if len(data) != 9:
             raise ValueError("PIR settings require nine bytes")
-        return cls(
+        settings = cls(
             decode_scene(data[0] & 3, data[2:5]),
             decode_scene((data[0] >> 2) & 3, data[5:8]),
             data[0] >> 4,
@@ -182,6 +199,8 @@ class PirSettings:
             (data[8] >> 2) & 7,
             data[8] & 0xE0,
         )
+        object.__setattr__(settings, "raw_settings", bytes(data))
+        return settings
 
 
 def pir_settings_get(destination: int) -> ExtendedCommand:

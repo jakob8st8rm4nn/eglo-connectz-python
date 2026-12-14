@@ -87,6 +87,8 @@ class BehaviorRegressions(unittest.IsolatedAsyncioTestCase):
         with patch.object(PirSettings, 'decode', side_effect=original_decode) as decode:
             result = (await self.mesh.read_pir_settings(ID, timeout=.08)).response
         self.assertEqual(result, expected)
+        self.assertEqual(result.raw_settings, expected.encode())
+        self.assertTrue(expected.matches(result))
         self.assertEqual(decode.call_count, 1)  # Not one filter decode plus one return decode.
 
         for value in (0, 255):

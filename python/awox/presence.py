@@ -159,6 +159,20 @@ class PresenceWritePart:
     def enabled(self) -> bool:
         return bool(self.settings[0] & 0x80)
 
+    def matches(self, readback: PresenceRead | None) -> bool:
+        """Compare all stored settings except transfer counters, without I/O.
+
+        Use an immediate valid read from the intended device. This does not
+        evaluate the write ACK or prove that a write caused the observed state.
+        """
+        if not isinstance(readback, PresenceRead) or not readback.valid:
+            return False
+        try:
+            actual = PresenceWritePart.from_read(readback).settings
+        except (ValueError, TypeError):
+            return False
+        return self.settings[:13] == actual[:13]
+
     def with_changes(self, *,
         enabled: bool | Unset = _UNSET,
         weekdays_mask: int | Unset = _UNSET,

@@ -16,6 +16,11 @@ SCHEDULE_PAIRS = {"nightlight": (5, 6), "dawn_simulator": (7, 8)}
 SCHEDULE_SINGLE_READS = {"timer": 2, "program": 3}  # Default single-part routines
 
 
+def _normalize_timer_time_byte(value: int) -> int:
+    """Clear the two timer time-mode bits, preserving the other six bits."""
+    return value & 0xFC
+
+
 def _program_routine(slot: int) -> int:
     if type(slot) is not int or slot not in (1, 2):
         raise ValueError("program slot must be 1 or 2")
@@ -344,6 +349,60 @@ class ScheduleWritePart:
     def enabled(self) -> bool:
         return bool(self.settings[0] & 0x80)
 
+    def matches(self, readback: SchedulePart | ScheduleRead | None) -> bool:
+        """Compare this part with an immediate configuration readback, without I/O.
+
+        A ScheduleRead must be complete; select its matching routine ID.
+        Compare both write parts separately for a paired configuration. The
+        caller must ensure the read belongs to the intended device.
+
+        Ignore transfer counters and accept clearing clock-hour bit 6 in
+        clock-mode programs 3/4. An enabled timer accepts the submitted
+        duration or one minute less, with a minimum reported value of one.
+        It also accepts the firmware rounding of an exact multiple of 256
+        up by one minute. Disabled timers require the exact duration.
+        Other stored bytes must match. This does not evaluate the write ACK
+        or prove that a write caused the observed state.
+        """
+        try:
+            if isinstance(readback, ScheduleRead):
+                if not readback.complete:
+                    return False
+                readback = (readback.start if readback.start.routine_id == self.routine_id
+                            else readback.end)
+            if not isinstance(readback, SchedulePart) or not readback.valid:
+                return False
+            actual = ScheduleWritePart.from_read(readback).settings
+        except (ValueError, TypeError):
+            return False
+        expected = self.settings
+        # All configuration bytes other than the two time bytes must match.
+        # The final byte contains transfer counters, not stored settings.
+        if actual[0] != expected[0] or actual[3:9] != expected[3:9]:
+            return False
+        if self.routine_id == 2:
+            # Compare against the same relative-time encoding as schedule_set.
+            if (actual[1] & 0x0F) != (_normalize_timer_time_byte(expected[1]) & 0x0F):
+                return False
+            duration = ((expected[1] & 0xF0) << 4) | expected[2]
+            remaining = ((actual[1] & 0xF0) << 4) | actual[2]
+            if not (1 <= duration <= 1439 and remaining >= 1):
+                return False
+            if remaining == duration:
+                return True
+            return self.enabled and (
+                remaining == duration - 1
+                # A zero low byte is sent as 1. Normalizing duration - 1
+                # this way would only produce the already accepted duration.
+                or (duration % 256 == 0 and remaining == duration + 1)
+            )
+        if actual[1] != expected[1]:
+            return False
+        return actual[2] == expected[2] or (
+            self.routine_id in (3, 4) and (expected[1] & 3) == 1
+            and actual[2] == (expected[2] & 0xBF)
+        )
+
     def with_changes(self, *,
         enabled: bool | Unset = _UNSET,
         weekdays_mask: int | Unset = _UNSET,
@@ -536,6 +595,6 @@ def schedule_set(destination: int, settings) -> ExtendedCommand:
     encoded_settings = settings.settings
     if settings.routine_id == 2:
         normalized = bytearray(encoded_settings)
-        normalized[1] &= 252
+        normalized[1] = _normalize_timer_time_byte(normalized[1])
         encoded_settings = bytes(normalized)
     return addressed_query(destination, 0x33, encoded_settings)
