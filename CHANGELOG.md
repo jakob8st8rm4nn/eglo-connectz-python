@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.6.0] - 2026-12-16
+
+- Expose the original AwoX HomeControl friendly names for all 48 registered models through `AwoXModel.friendly_name`.
+
 ## [1.5.0] - 2026-12-14
 
 - Add pure `matches()` comparisons for schedule, presence, power-cut and PIR settings.

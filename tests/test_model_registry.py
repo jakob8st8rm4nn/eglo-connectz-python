@@ -4,7 +4,7 @@ from dataclasses import FrozenInstanceError
 from pathlib import Path
 import unittest
 
-from awox import AwoXModel, lookup_model, scanned_model_name
+from awox import AwoXModel, lookup_model, registered_model_code, scanned_model_name
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +26,20 @@ class ModelRegistryTests(unittest.TestCase):
         self.assertEqual(list(newer.values()).count('modern'), 48)
         for name, protocol in newer.items():
             self.assertEqual(lookup_model(name), AwoXModel(name, 'modern'))
+
+    def test_homecontrol_friendly_names(self):
+        path = ROOT / 'tests' / 'fixtures' / 'apk-friendly-names-1.14.11.csv'
+        with path.open(encoding='utf-8', newline='') as source:
+            rows = list(csv.DictReader(source, delimiter=';'))
+
+        self.assertEqual(len(rows), 48)
+        self.assertEqual({row['model_name'] for row in rows}, set(apk_models('1.14.11')))
+        for row in rows:
+            name = row['model_name']
+            with self.subTest(name=name):
+                self.assertEqual(registered_model_code(name), bytes.fromhex(row['model_code']))
+                self.assertEqual(lookup_model(name).friendly_name, row['friendly_name'])
+        self.assertIsNone(AwoXModel('unknown', 'modern').friendly_name)
 
     def test_explicit_known_models_not_marketing_guess(self):
         self.assertEqual(lookup_model('EGLO-ZM-RGB-TW').protocol, 'modern')

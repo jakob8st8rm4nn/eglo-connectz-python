@@ -148,6 +148,9 @@ steps explicitly.
 ## Model metadata
 
 `lookup_model(name)` returns an `AwoXModel` for a registered name, or `None`.
+`model.friendly_name` returns the original HomeControl 1.14.11 model
+`friendlyName`, for example `EGLO Zigbee RGB+TW` for `EGLO-ZM-RGB-TW`.
+A directly constructed `AwoXModel` with an unregistered name returns `None`.
 Use the model object to read its metadata together:
 
 - `properties` returns the app descriptor tuple, preserving order and duplicates.

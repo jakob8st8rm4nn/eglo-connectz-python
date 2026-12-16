@@ -27,6 +27,11 @@ class AwoXModel:
     protocol: Literal["modern"]
 
     @property
+    def friendly_name(self) -> str | None:
+        """Return the HomeControl 1.14.11 friendlyName for a registered model."""
+        return _FRIENDLY_NAMES.get(self.name)
+
+    @property
     def properties(self) -> tuple[str, ...] | None:
         """Return the app descriptor properties in their original order."""
         from .model_properties import lookup_model_properties
@@ -74,59 +79,59 @@ _COLOR_TEMPERATURE_RANGES_KELVIN = MappingProxyType({
 })
 
 
-_MODEL_NAMES = (
-    "E2G-ZMB-RGB-TW",
-    "EBF-RGB-ZMB",
-    "EBF-RGB-ZMB-CLB",
-    "EBF-RGB-Zm",
-    "EBF-RGB-Zm-CLP",
-    "EDUAL-RGB2TW-2BT",
-    "EDUAL-RGBTW-TW",
-    "EDUAL2G-RGBTW-TW",
-    "EGLO-MAT-Dimmable",
-    "EGLO-MAT-RGB-TW",
-    "EGLO-MAT-TW",
-    "EGLO-ZM-Dimmable",
-    "EGLO-ZM-RGB-TW",
-    "EGLO-ZM-RGB-W",
-    "EGLO-ZM-RGBTW-CLP",
-    "EGLO-ZM-TW",
-    "EGLO-ZM-TW-CLP",
-    "EGLO-ZMB-Dimmable",
-    "EGLO-ZMB-Dimmable-I2C",
-    "EGLO-ZMB-RGB-TW",
-    "EGLO-ZMB-RGB-W",
-    "EGLO-ZMB-TW",
-    "EGLO-ZMB-TW-2BT",
-    "EGLO-ZMB-TW-CLB",
-    "EGLO-ZMB-TW-CLP",
-    "EGLO-ZMB-TW-I2C",
-    "EMAT-RGB-TW-CLB",
-    "EMAT-RGB-TW-CLP",
-    "EMAT-RGB-TW-I2C",
-    "EMAT-RGB-W-I2C",
-    "EMAT-TW-CLP",
-    "EPIR-Zm",
-    "ERCU-3groups-Zm",
-    "ERCU-WS-Zm",
-    "ERCU-Zm",
-    "ESMLFzm-w6-Dimm",
-    "ESMLFzm-w6-TW",
-    "ESMLzm-TW-GU10",
-    "ESMLzm-c13g",
-    "ESMLzm-c5-E14",
-    "ESMLzm-c5-GU10",
-    "ESMLzm-c9",
-    "EZMB-RGB-TW-2BT",
-    "EZMB-RGB-TW-CLB",
-    "EZMB-RGB-TW-CLP",
-    "EZMB-RGB-TW-I2C",
-    "EZMB-RGB-W-I2C",
-    "GENLzm",
-)
+_FRIENDLY_NAMES = MappingProxyType({
+    "E2G-ZMB-RGB-TW": "EGLO Zigbee RGB+TW",
+    "EBF-RGB-ZMB": "EGLO Backlight/Frontlight luminaire",
+    "EBF-RGB-ZMB-CLB": "EGLO Backlight/Frontlight luminaire",
+    "EBF-RGB-Zm": "EGLO Backlight/Frontlight luminaire",
+    "EBF-RGB-Zm-CLP": "EGLO Backlight/Frontlight luminaire",
+    "EDUAL-RGB2TW-2BT": "EGLO Dual Light 2 Buttons",
+    "EDUAL-RGBTW-TW": "EGLO Dual Light",
+    "EDUAL2G-RGBTW-TW": "EGLO Dual Light",
+    "EGLO-MAT-Dimmable": "EGLO Matter Dimmable",
+    "EGLO-MAT-RGB-TW": "EGLO Matter RGB+TW",
+    "EGLO-MAT-TW": "EGLO Matter TW",
+    "EGLO-ZM-Dimmable": "EGLO Zigbee Dimmable",
+    "EGLO-ZM-RGB-TW": "EGLO Zigbee RGB+TW",
+    "EGLO-ZM-RGB-W": "EGLO Zigbee RGB+W",
+    "EGLO-ZM-RGBTW-CLP": "EGLO Zigbee RGB+TW",
+    "EGLO-ZM-TW": "EGLO Zigbee TW",
+    "EGLO-ZM-TW-CLP": "EGLO Zigbee TW",
+    "EGLO-ZMB-Dimmable": "EGLO Zigbee Dimmable",
+    "EGLO-ZMB-Dimmable-I2C": "EGLO Zigbee Dimmable",
+    "EGLO-ZMB-RGB-TW": "EGLO Zigbee RGB+TW",
+    "EGLO-ZMB-RGB-W": "EGLO Zigbee RGB+W",
+    "EGLO-ZMB-TW": "EGLO Zigbee TW",
+    "EGLO-ZMB-TW-2BT": "EGLO Zigbee TW 2 Buttons",
+    "EGLO-ZMB-TW-CLB": "EGLO Zigbee TW",
+    "EGLO-ZMB-TW-CLP": "EGLO Zigbee TW",
+    "EGLO-ZMB-TW-I2C": "EGLO Zigbee TW",
+    "EMAT-RGB-TW-CLB": "EGLO Matter RGB+TW",
+    "EMAT-RGB-TW-CLP": "EGLO Matter RGB+TW",
+    "EMAT-RGB-TW-I2C": "EGLO Matter RGB+TW I2C",
+    "EMAT-RGB-W-I2C": "EGLO Matter RGB+W I2C",
+    "EMAT-TW-CLP": "EGLO Matter TW",
+    "EPIR-Zm": "EGLO Zigbee PIR Sensor",
+    "ERCU-3groups-Zm": "EGLO Zigbee RCU 3 buttons",
+    "ERCU-WS-Zm": "EGLO Smart switch",
+    "ERCU-Zm": "EGLO Zigbee RCU",
+    "ESMLFzm-w6-Dimm": "EGLO Zigbee Dimmable",
+    "ESMLFzm-w6-TW": "EGLO Filament Zigbee TW",
+    "ESMLzm-TW-GU10": "EGLO Zigbee TW",
+    "ESMLzm-c13g": "EGLO Zigbee RGB+TW",
+    "ESMLzm-c5-E14": "EGLO Zigbee RGB+TW",
+    "ESMLzm-c5-GU10": "EGLO Zigbee RGB+TW",
+    "ESMLzm-c9": "EGLO Zigbee RGB+TW",
+    "EZMB-RGB-TW-2BT": "EGLO Zigbee 2 Buttons",
+    "EZMB-RGB-TW-CLB": "EGLO Zigbee RGB+TW",
+    "EZMB-RGB-TW-CLP": "EGLO Zigbee RGB+TW",
+    "EZMB-RGB-TW-I2C": "EGLO Zigbee RGB+TW",
+    "EZMB-RGB-W-I2C": "EGLO Zigbee RGB+W",
+    "GENLzm": "GenericLIGHTzm",
+})
 
 # Immutable internal mapping, constructed once without I/O.
-_MODELS = MappingProxyType({name: AwoXModel(name, "modern") for name in _MODEL_NAMES})
+_MODELS = MappingProxyType({name: AwoXModel(name, "modern") for name in _FRIENDLY_NAMES})
 
 
 def lookup_model(name: str) -> AwoXModel | None:
