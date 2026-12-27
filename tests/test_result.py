@@ -3,8 +3,11 @@ import asyncio
 import unittest
 from dataclasses import FrozenInstanceError
 from typing import get_type_hints
+from unittest.mock import patch
 
 from awox import AwoXMeshSession, Lamp, Result, PresenceWritePart, ScheduleWritePart, routine_white_settings, ConnectionLost
+from awox.session import Receipt
+from awox.frames import COMMAND_UUID
 from test_session_operations import FakeTransport, ID, MAC, CREDS
 
 
@@ -44,6 +47,7 @@ class ResultContract(unittest.IsolatedAsyncioTestCase):
                     result = await getattr(target, name)(*positional, timeout=.005)
                     self.assertIsInstance(result, Result)
                     self.assertIs(result.success, False)
+                    self.assertIsNone(result.response_time)
                     if name in ('set_timer', 'set_program', 'set_nightlight', 'set_dawn_simulator'):
                         self.assertIsNone(result.response.start_response)
                         self.assertFalse(result.response.end_sent)
@@ -63,11 +67,26 @@ class ResultContract(unittest.IsolatedAsyncioTestCase):
                     result = await getattr(self.lamp, name)(*args, timeout=.05)
                     self.assertIs(result.success, code == 0)
                     self.assertEqual(result.response.status_code, code)
+                    self.assertEqual(result.response_time, 0.0)
         for code in (0, 0x94, 0xFE):
             self.transport.reply = (0x29, bytes((0, 0, code)))
             result = await self.mesh.set_time_with_timezone(946684800000, 'UTC0', timeout=.05)
             self.assertIs(result.success, code == 0)
             self.assertEqual(result.response.status_code, code)
+            self.assertEqual(result.response_time, 0.0)
+
+    async def test_group_read_result_uses_device_status(self):
+        for code in (0, 0x94, 0xC0, 0xFE):
+            for target, args in ((self.lamp, ()), (self.mesh, (ID,))):
+                with self.subTest(status=code, target=type(target).__name__):
+                    payload = ID.to_bytes(2, 'little') + bytes((code, 0))
+                    self.transport.reply = (0x08, payload)
+                    result = await target.read_mesh_groups(*args, timeout=.05)
+                    self.assertIs(result.success, code == 0)
+                    self.assertEqual(result.response.status_code, code)
+                    self.assertEqual(result.response.group_addresses, ())
+                    self.assertEqual(result.response.raw_response[:5], b'\x08' + payload)
+                    self.assertEqual(result.response_time, 0.0)
 
     async def test_empty_zero_unknown_and_disabled_reads_are_successful(self):
         cases = (
@@ -83,21 +102,25 @@ class ResultContract(unittest.IsolatedAsyncioTestCase):
                 result = await getattr(self.lamp, name)(timeout=.05)
                 self.assertIs(result.success, True)
                 self.assertTrue(check(result.response))
+                self.assertEqual(result.response_time, 0.0)
 
     async def test_failed_or_partial_reads_retain_diagnostics(self):
         self.transport.reply = (0x3C, bytes.fromhex('3412ff8201'))
         result = await self.lamp.read_presence_simulator(timeout=.05)
         self.assertFalse(result.success)
         self.assertEqual(result.response.error_code, 0x82)
+        self.assertEqual(result.response_time, 0.0)
         self.transport.reply = (0x35, bytes.fromhex('3412ff8205'))
         result = await self.lamp.read_schedule_part(5, timeout=.05)
         self.assertFalse(result.success)
         self.assertEqual(result.response.error_code, 0x82)
+        self.assertEqual(result.response_time, 0.0)
         self.transport.reply = (0x35, bytes.fromhex('341285810000ff0001144d0111'))
         result = await self.lamp.read_nightlight(timeout=.01)
         self.assertFalse(result.success)
         self.assertTrue(result.response.start.valid)
         self.assertIsNone(result.response.end)
+        self.assertIsNone(result.response_time)
 
     async def test_partial_write_preserves_first_ack_and_end_sent(self):
         start, end = self.operations()['set_nightlight']
@@ -107,6 +130,60 @@ class ResultContract(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result.response.start_response.requires_followup)
         self.assertTrue(result.response.end_sent)
         self.assertIsNone(result.response.end_response)
+        self.assertIsNone(result.response_time)
+
+    async def test_group_reply_during_delayed_gatt_write_is_zero(self):
+        # The response was already captured, but the GATT write is still pending.
+        self.transport.reply = (0x08, bytes.fromhex('341200010080'))
+        self.transport.block_command = asyncio.Event()
+        task = asyncio.create_task(self.lamp.read_mesh_groups(timeout=.01))
+        async def wait_for_write():
+            while not any(c == COMMAND_UUID for c, _, _ in self.transport.writes):
+                await asyncio.sleep(0)
+
+        try:
+            await asyncio.wait_for(wait_for_write(), timeout=1)
+            await asyncio.sleep(.03)  # Longer than the requested reply timeout.
+            self.assertFalse(task.done())
+        finally:
+            self.transport.block_command.set()
+            result = await task
+        self.assertEqual(result.response.group_addresses, (0x8000,))
+        self.assertEqual(result.response_time, 0.0)
+
+    async def test_response_time_measures_capture_not_write_or_wait_duration(self):
+        original_write = self.transport.write
+        original_wait = Receipt.wait
+        observed = {}
+
+        async def slow_write(characteristic, data, response):
+            if characteristic == COMMAND_UUID:
+                await asyncio.sleep(.03)
+            await original_write(characteristic, data, response)
+
+        async def delayed_wait(receipt, **kwargs):
+            await asyncio.sleep(.01)
+            self.transport.emit(0x08, bytes.fromhex('341200010080'))
+            notification = await original_wait(receipt, **kwargs)
+            observed['delay'] = receipt._received_at - receipt._written_at
+            await asyncio.sleep(.03)  # Caller resumes well after capture.
+            return notification
+
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        with patch.object(self.transport, 'write', slow_write), patch.object(Receipt, 'wait', delayed_wait):
+            result = await self.lamp.read_mesh_groups(timeout=.2)
+        self.assertTrue(result.success)
+        self.assertEqual(result.response.group_addresses, (0x8000,))
+        self.assertGreater(result.response_time, 0.0)
+        self.assertEqual(result.response_time, observed['delay'])
+        self.assertGreater(loop.time() - start - result.response_time, .05)
+
+    async def test_single_schedule_write_has_response_time(self):
+        self.transport.reply = (0x33, bytes.fromhex('3412000002'))
+        result = await self.lamp.set_timer(*self.operations()['set_timer'], timeout=.05)
+        self.assertEqual(result.response_time, 0.0)
+        self.assertTrue(result.success)
 
     async def test_exceptions_and_cancellation_remain_exceptions(self):
         with self.assertRaises(ValueError):

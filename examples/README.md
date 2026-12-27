@@ -49,7 +49,7 @@ settings.
 | 24 | [`app_24_dawn_simulator.py`](app_24_dawn_simulator.py) | Read, build a daily 06:30-07:00 white dawn window with a fade field, read back |
 | 25 | [`app_25_presence_simulator.py`](app_25_presence_simulator.py) | Read, build one weekday 09:00-09:30 white-light selection, read back |
 | 26 | [`app_26_remote_provisioning.py`](app_26_remote_provisioning.py) | Enroll ERCU-Zm or ERCU-WS-Zm with one group or ERCU-3groups-Zm with three ordered groups |
-| 27 | [`app_27_factory_lamp_provisioning.py`](app_27_factory_lamp_provisioning.py) | Provision one factory lamp; report completion and an optional new ID |
+| 27 | [`app_27_factory_lamp_provisioning.py`](app_27_factory_lamp_provisioning.py) | Provision one factory lamp; report completion and an optional raw address |
 | 28 | [`app_28_remove_from_mesh.py`](app_28_remove_from_mesh.py) | Send exactly one explicit removal query and disconnect |
 | 29 | [`app_29_track_command_reply.py`](app_29_track_command_reply.py) | Connect directly, write back existing groups once, track the matching 0x0C reply, and read back |
 
@@ -60,7 +60,7 @@ settings.
 | --- | --- |
 | 15 and 29 | Use a direct connection to read the target's group list. Example 15 connects directly to the lamp, replaces its whole list and controls the group. Example 29 writes back the observed list once and tracks the reply. It reads the list again after a matching reply arrives. |
 | 17 and 18 | Example 17 overwrites numbered scene slot 1. Example 18 changes the power-cut setting. Its custom scene is separate from numbered scenes. |
-| 19 and 20 | Example 19 connects directly to the PIR and sends one addressless settings write. Example 20 sends clock and timezone commands and requires sufficient MTU. See [Time](../docs/DEVICE_FEATURES.md#time). |
+| 19 and 20 | Example 19 connects directly to the PIR and sends one addressless settings write. Example 20 sends clock and timezone commands and requires sufficient MTU. See [Device time](../docs/ROUTINE_BEHAVIOR.md#clock-writes). |
 | 21–25 | Each script replaces and enables a stored routine after a successful initial read. To disable it in the example, set `enabled=False` for each record in that routine. |
 | 26–28 | Connect directly. Examples 26 and 27 change mesh credentials and may assign a new mesh ID. Example 28 sends a mesh removal command. See [Provisioning](../docs/PROVISIONING.md) for the network key and factory login requirements. |
 
@@ -73,5 +73,7 @@ For Example 26, activate your remote's smartphone (Bluetooth pairing) mode
 according to its manual and confirm the prompt. The script observes the
 advertisements for 15 seconds and uses the received device name for the factory
 login. For both provisioning examples, the target mesh credentials and key
-must already be available. Check the assigned remote groups or confirm the
-lamp's new identity after setup.
+must already be available. Both examples set an independent 10-second
+cleanup wait limit without changing the 20-second completion-reply window.
+An observed 0x83 does not establish a valid unique address; verify identity
+and assigned remote groups independently after setup.

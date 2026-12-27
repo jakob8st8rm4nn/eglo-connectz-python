@@ -1,8 +1,11 @@
 """AwoX HomeControl Bluetooth protocol building blocks. Importing performs no I/O."""
 
-from ._validation import is_valid_unicast_mesh_id
+from ._validation import (
+    MAX_LAMP_GROUPS, is_valid_group_address, is_valid_unicast_mesh_id,
+    validate_lamp_groups, DeviceMappingChanged,
+)
 from .lighting import hs_to_native, mired_from_percent, percent_from_mired
-from .authentication import Credentials
+from .authentication import Credentials, CredentialsRejected
 from .result import Result
 from .frames import Frame, ExtendedCommand, ExtendedNotification
 from .session import AwoXMeshSession, Receipt
@@ -18,6 +21,8 @@ from .status import (
     MeshStatusFrame,
     parse_status_variant,
     status_query,
+    status_mac_tail,
+    matches_device_mac,
 )
 from .provisioning import ProvisioningSettings, ProvisioningResult, factory_credentials
 from .groups import MeshGroupMembership, MeshGroupSetResponse
@@ -28,6 +33,7 @@ from .power_cut import (
     power_cut_color_scene,
     power_cut_hs_scene,
     power_cut_scene_with_changes,
+    is_valid_power_cut_scene,
 )
 from .light_settings import (
     LightSettings,
@@ -43,12 +49,14 @@ from .schedule import (
     ScheduleSetResponse,
     ScheduleWriteResult,
     schedule_end_weekdays_mask,
+    schedule_routine_ids,
 )
 from .presence import PresenceRead, PresenceWritePart, PresenceSetResponse
 from .pir import PirSettings, SceneConfig
 from .clock import Time29Ack, parse_time29_ack
 from .timezone_rule import (
     AndroidTransitionRule,
+    is_valid_timezone_rule,
     apk_posix_offset,
     apk_transition_time,
     format_apk_transition,

@@ -159,6 +159,11 @@ class PresenceWritePart:
     def enabled(self) -> bool:
         return bool(self.settings[0] & 0x80)
 
+    @property
+    def configuration_bytes(self) -> bytes:
+        """Original settings without the final transfer-counter byte."""
+        return self.settings[:-1]
+
     def matches(self, readback: PresenceRead | None) -> bool:
         """Compare all stored settings except transfer counters, without I/O.
 
@@ -168,10 +173,10 @@ class PresenceWritePart:
         if not isinstance(readback, PresenceRead) or not readback.valid:
             return False
         try:
-            actual = PresenceWritePart.from_read(readback).settings
+            actual = PresenceWritePart.from_read(readback).configuration_bytes
         except (ValueError, TypeError):
             return False
-        return self.settings[:13] == actual[:13]
+        return self.configuration_bytes == actual
 
     def with_changes(self, *,
         enabled: bool | Unset = _UNSET,

@@ -10,15 +10,17 @@ controls physically afterward.
 
 The three-group model writes its list before network setup; the other models
 carry their single group in the network parameters. The group-list write
-does not require a positive ACK before network setup.
-All three models use the one-second wizard pause before network setup. On
-the three-group model the pause follows the group-list write.
+does not wait for an ACK. This example deliberately reproduces the one-second
+wizard pause; it is not a requirement imposed by the library. On the
+three-group model the pause follows the group-list write. Completion is an
+observed 0x83, not proof of button assignment or a valid unique address.
 """
 
 import asyncio
 from awox import (AwoXMeshSession, AdvertisementRecord, Credentials,
                   DiscoveredDevice, ESPHomeProxy, ProvisioningSettings,
-                  factory_credentials, registered_model_code)
+                  factory_credentials, registered_model_code, is_valid_group_address,
+                  is_valid_unicast_mesh_id)
 
 # Edit your local copy; never commit real credentials or device identifiers.
 PROXY_HOST = ""             # ESPHome proxy IP address or hostname
@@ -35,8 +37,8 @@ async def main():
     if not PROXY_HOST or not MESH_NAME or not REMOTE_MAC or not NETWORK_KEY_HEX:
         raise ValueError("Set PROXY_HOST, MESH_NAME, REMOTE_MAC and NETWORK_KEY_HEX.")
     if (not isinstance(BUTTON_GROUPS, (tuple, list)) or len(BUTTON_GROUPS) not in (1, 3)
-            or any(type(group) is not int or not 1 <= group < 0xFFFF for group in BUTTON_GROUPS)):
-        raise ValueError("Choose one or three distinct nonzero BUTTON_GROUPS, excluding broadcast.")
+            or not all(is_valid_group_address(group) for group in BUTTON_GROUPS)):
+        raise ValueError("Choose one or three distinct native BUTTON_GROUPS (0x8000..0x80FF).")
     if len(set(BUTTON_GROUPS)) != len(BUTTON_GROUPS):
         raise ValueError("Choose distinct BUTTON_GROUPS.")
 
@@ -88,7 +90,10 @@ async def main():
         required_groups = group_counts[record.model_lookup_code]
         if len(BUTTON_GROUPS) != required_groups:
             raise ValueError(f"This remote requires {required_groups} BUTTON_GROUPS entries.")
-        current_id = record.mesh_address & 0xFFFF
+        current_id = record.mesh_address_unsigned
+        if current_id is None or (current_id != 0 and not is_valid_unicast_mesh_id(current_id)):
+            print("Invalid current device address; nothing was written.")
+            return
 
         # Authenticate with the current received name, not the new MESH_NAME.
         current = factory_credentials(
@@ -104,7 +109,7 @@ async def main():
             # All models wait before starting the network setup.
             await asyncio.sleep(1)
             result = await setup.provision(
-                current_id, settings, timeout=20,
+                current_id, settings, timeout=20, disconnect_timeout=10,
                 provisioning_byte=record.provisioning_byte,
             )
         if record.provisioning_byte == 0xA0:
@@ -114,8 +119,10 @@ async def main():
         if not result.completed:
             print("No provisioning completion received; outcome unknown. Do not automatically retry.")
             return
-        print("Provisioning completion observed; new ID:",
+        print("Provisioning completion observed; reported address:",
               f"0x{result.mesh_id:04X}" if result.mesh_id is not None else "not reported")
+        if not is_valid_unicast_mesh_id(result.mesh_id):
+            print("No valid individual address reported; establish identity before addressed commands.")
         print("Check buttons physically. Lamps must belong to the configured groups.")
         # Completion does not prove that every physical control works.
 

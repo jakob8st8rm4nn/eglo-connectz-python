@@ -20,6 +20,8 @@ The flat package separates pure protocol functions from communication:
    and `MeshTarget` are thin targets with no connection or independent cache.
 
 The same session exposes lighting, status and direct-device setup operations.
+Lamp membership writes share the pure group-list validator; generic session
+operations and frame codecs remain independent of model-specific setup policy.
 
 Both Bleak transport entry points use the same client lifecycle. The automatic
 entry point delegates route preparation and local reception to BlueZ support,
@@ -48,15 +50,16 @@ subscription.
 
 ## One write
 
+See [Protocol format](PROTOCOL_FORMAT.md) for the byte layouts and ATT transform.
+
 The caller chooses a target or builds a pure Frame. The current connection is
 captured; the connection serializes its writes, checks generation and encrypts
 with its current key. GATT writes use `response=True`. A transport response confirms the GATT
 write. A mesh reply or status readback is a separate observation. The library
 does not replay the frame.
 
-The frame's transition field requests a device fade; it is not a send delay.
-Default 200 ms matches the APK. Dual-zone `00 02` and ordinary `02 00` are
-different layouts and are not merged.
+Feature codecs own transition fields and their wire layouts; see
+[Lighting behavior](LIGHTING_BEHAVIOR.md#transitions-and-wire-layout).
 
 ## Replies and observations
 
@@ -67,26 +70,31 @@ inferred from `kind`. The session maintains passive identity-checked status
 caches, while `read_`/`set_` use validated family decoders for their returns.
 Optional APK response classifications are available through
 `session.decode_apk_notification` for reference-data inspection. The live
-notification callback uses a single raw receive decoder.
+notification callback uses a single raw receive decoder. The optional
+`on_device_identity` callback observes structurally parsed status before
+identity filtering, without a second decoder. The caller owns identity
+resolution and may replace the registered mapping without reopening the
+connection, even from a synchronous notification callback while operations
+are active. Only changed entries lose cached observations and invalidate their
+lamp handles. Per-address mapping generations are snapshotted before waiting
+and checked after existing session locks and at the `before_write` GATT hook. The
+session distinguishes local `DeviceMappingChanged` errors from link loss;
+no transport or command scheduler is added. Affected reply windows fail the
+caller but keep their original wire selector reservation until expiry or
+connection loss, so unchanged selectors and operations can continue.
 
-Receipt observation is armed at the actual write boundary. Waiting is explicit
-and does not lock unrelated writes. Overlapping pending observation windows (including wildcard selectors and
-0x80/0x82) are rejected locally; one notification completes at most one
-receipt. Deadline checks use the receive timestamp even when timer callbacks are
-late. Each ordinary reply window starts after its GATT write (default 15 seconds),
-including each part of a schedule pair. Raw send-only writes remain possible, but cannot create causal
-guarantees absent an on-air transaction identifier.
+The session arms receipts at the write boundary, reserves nonoverlapping
+reply selectors and evaluates the receive timestamp against the deadline.
+The public timing, cancellation and result contracts are described in
+[Python API](PYTHON_API.md#explicit-response-tracking).
 
-The application owns target selection, delays, retries and optional raw response
-branches. The explicit low-level operations never initiate a follow-up write.
-The optional `set_nightlight()` / `set_dawn_simulator()` convenience methods
-implement the established 0x99-gated schedule pair. `provision()` implements
-an APK-oriented direct-device setup sequence when deliberately invoked; it
-writes optional groups without a mandatory positive 0x0C ACK, checks Pair07,
-and observes 0x83. It does not scan devices, choose model groups, start a
-wizard timer or retry. Reply locks serialize convenience calls that share a
-reply selector. A schedule lock also guards a whole schedule operation on the
-same destination, and a provisioning lock guards the direct setup sequence.
+The application owns target selection, delays and retries. Low-level sends
+never initiate follow-up operations. Reply locks serialize convenience calls
+sharing a selector; a schedule lock spans a whole schedule operation on the
+same destination and a provisioning lock guards direct-device setup. The
+session coordinates these feature operations without duplicating their
+codecs. See [routine access](ROUTINE_BEHAVIOR.md#paired-configuration-access)
+and [provisioning](PROVISIONING.md#provisioning-a-device) for the sequences.
 
 ## Lifecycle
 

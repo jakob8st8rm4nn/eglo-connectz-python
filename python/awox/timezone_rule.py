@@ -176,15 +176,14 @@ def _android_name(name: str | None, fallback: str) -> str:
     return name if name is not None and _ANDROID_NAME.fullmatch(name) else fallback
 
 
-def _fits_wire_rule(value: str) -> bool:
-    # APK i9.t: empty, NUL and more than 30 US-ASCII bytes are unrepresentable.
-    if not 1 <= len(value) <= 30:
-        return False
-    try:
-        data = value.encode("ascii")
-    except UnicodeEncodeError:
-        return False
-    return bool(data) and b"\0" not in data and len(data) <= 30
+def is_valid_timezone_rule(value: object) -> bool:
+    """Whether a POSIX rule fits the native 0x29 wire field.
+
+    Require 1..30 printable non-space ASCII characters. This does not
+    parse POSIX syntax or establish firmware/zone semantics.
+    """
+    return (isinstance(value, str) and 1 <= len(value) <= 30
+            and all(0x21 <= ord(char) <= 0x7E for char in value))
 
 
 def format_apk_fixed_timezone(
@@ -203,7 +202,7 @@ def format_apk_fixed_timezone(
             "standard_offset_seconds outside Java ZoneOffset +/-18-hour range"
         )
     value = f"UTC{apk_posix_offset(standard_offset_seconds)}"
-    return None if has_future_transition or not _fits_wire_rule(value) else value
+    return None if has_future_transition or not is_valid_timezone_rule(value) else value
 
 
 def format_apk_dst_timezone(
@@ -259,4 +258,4 @@ def format_apk_dst_timezone(
     if sum(map(len, parts)) > 30:
         return None
     rendered = "".join(parts)
-    return rendered if _fits_wire_rule(rendered) else None
+    return rendered if is_valid_timezone_rule(rendered) else None

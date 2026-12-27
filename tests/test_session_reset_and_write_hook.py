@@ -159,7 +159,7 @@ class SessionResetTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_disconnect_clears_all_observations_and_reconnect_retains_mac_check(self):
         statuses = self.session._statuses
-        expected_macs = dict(statuses._expected)
+        expected_macs = dict(statuses._device_macs)
         self.transport.emit(0x80, _VALID_STATUS)
         first = self.session.get_status(ID)
         self.assertIsNotNone(first)
@@ -178,7 +178,7 @@ class SessionResetTests(unittest.IsolatedAsyncioTestCase):
 
         await self.session.disconnect()
         self.assertIs(self.session._statuses, statuses)
-        self.assertEqual(statuses._expected, expected_macs)
+        self.assertEqual(statuses._device_macs, expected_macs)
         self.assertEqual(self.session._devices, {ID: MAC})
         self.assertEqual(statuses.states, {})
         self.assertIsNone(statuses.get(ID))

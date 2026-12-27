@@ -17,10 +17,13 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable, Mapping, TypeVar
 
 from .result import Result
-from ._validation import DEFAULT_REPLY_TIMEOUT, _valid_timeout, _valid_mesh_destination
+from ._validation import (
+    DEFAULT_REPLY_TIMEOUT, _valid_timeout, _valid_mesh_destination, _valid_device_address,
+    DeviceMappingChanged,
+)
 from .authentication import Credentials
 from .connection import MeshConnection
-from .frames import ExtendedCommand, ExtendedNotification, control
+from .frames import ExtendedCommand, ExtendedNotification, control, addressed_query
 from . import lighting, groups, power_cut, schedule, presence, pir, provisioning, clock
 from .status import (
     StatusStore, LampStatus, MeshStatusFrame,
@@ -28,7 +31,7 @@ from .status import (
 )
 from .transport import (
     GattTransport, ConnectionLost, _observe_task_result, _require_cleanup_success,
-    _result_before_deadline, _task_failed, _wait_for_tasks_until,
+    _await_operation_with_timeout, _result_before_deadline, _task_failed, _wait_for_tasks_until,
 )
 from .targets import Lamp, MeshTarget
 
@@ -41,7 +44,6 @@ _ReplyT = TypeVar("_ReplyT")
 class _ProvisioningAttempt:
     session: AwoXMeshSession
     connection: MeshConnection
-    mesh_id: int | None = None
 
 
 # Delegated tasks inherit the connection for their own provisioning attempt.
@@ -55,6 +57,8 @@ class Receipt:
 
     Created before the actual write; retained until consumed, disconnected or
     expired. wait() never resends and never extends the original deadline.
+    Mapping-invalidated windows fail the caller but reserve their selector
+    until the original deadline or connection loss.
     The result is the decoded notification, not proof of physical execution.
     """
 
@@ -62,19 +66,22 @@ class Receipt:
         self, session: AwoXMeshSession, opcode: int, target: int | None,
         routine: int | None, timeout: float, factory: bool = False,
         accept: Callable[[ExtendedNotification], bool] | None = None,
-        *, lamp_status: bool = False,
+        *, lamp_status: bool = False, destination: int | None = None,
     ) -> None:
         self._session = session
         self._opcode, self._target, self._routine = opcode, target, routine
         self._factory = factory
+        self._destination = destination
         self._timeout = timeout
         self._future = asyncio.get_running_loop().create_future()
         self._future.add_done_callback(
             lambda f: None if f.cancelled() else f.exception()
         )
+        self._written_at: float | None = None
         self._deadline = None
         self._timer = None
         self._invalidated = False
+        self._mapping_changed = False
         self._accept = accept
         self._lamp_status = lamp_status
         self._observed_status: LampStatus | None = None
@@ -82,8 +89,18 @@ class Receipt:
 
     def _written(self):
         """Start the local reply deadline after the GATT write finishes."""
-        self._deadline = asyncio.get_running_loop().time() + self._timeout
+        self._written_at = asyncio.get_running_loop().time()
+        self._deadline = self._written_at + self._timeout
         self._timer = asyncio.get_running_loop().call_at(self._deadline, self._expire)
+
+    def _result(
+        self, response: _ReplyT | None, check: Callable[[_ReplyT], bool] | None = None,
+    ) -> Result[_ReplyT]:
+        """Use the captured receive time, independent of when the caller resumes."""
+        response_time = None
+        if response is not None and self._received_at is not None and self._written_at is not None:
+            response_time = max(0.0, self._received_at - self._written_at)
+        return Result._from_response(response, check, response_time=response_time)
 
     def _expire(self):
         """Complete an unanswered local reply window with None and release it."""
@@ -97,6 +114,18 @@ class Receipt:
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
+
+    def _invalidate_mapping(self) -> None:
+        """Fail the caller but reserve this wire selector until its original deadline."""
+        self._mapping_changed = True
+        if not self._future.done():
+            self._future.set_exception(DeviceMappingChanged("response window mapping changed"))
+
+    def _require_valid(self) -> None:
+        if self._invalidated:
+            raise ConnectionLost("receipt belongs to a closed connection")
+        if self._mapping_changed:
+            raise DeviceMappingChanged("response window mapping changed")
 
     def _matches(self, n: ExtendedNotification, raw_status: MeshStatusFrame | None) -> bool:
         """Match one notification, using the already matched raw status if present."""
@@ -156,12 +185,12 @@ class Receipt:
         """Return the captured notification or None within the remaining window.
 
         Use one waiter per receipt. A timeout or cancellation of an active
-        wait ends response tracking for the receipt.
+        wait ends response tracking for the receipt; mapping-invalidated
+        windows retain only the original selector reservation.
         """
         if timeout is not None and not _valid_timeout(timeout):
             raise ValueError("timeout must be positive and finite")
-        if self._invalidated:
-            raise ConnectionLost("receipt belongs to a closed connection")
+        self._require_valid()
         if self._deadline is None:
             raise RuntimeError("receipt is not ready until the write completes")
         now = asyncio.get_running_loop().time()
@@ -172,8 +201,7 @@ class Receipt:
             return None
         try:
             done, _ = await asyncio.wait({self._future}, timeout=remaining)
-            if self._invalidated:
-                raise ConnectionLost("receipt belongs to a closed connection")
+            self._require_valid()
             if not done:
                 return None
             # A notification can run before an already-due wait timer.
@@ -181,7 +209,8 @@ class Receipt:
                 return None
             return self._future.result()
         finally:
-            self._release()
+            if not self._mapping_changed:
+                self._release()
 
 
 def _validate_zone(zone: int) -> None:
@@ -208,8 +237,10 @@ class AwoXMeshSession:
         on_status: Callable[[LampStatus], None] | None = None,
         on_mesh_status: Callable[[MeshStatusFrame], None] | None = None,
         on_notification: Callable[[ExtendedNotification], None] | None = None,
+        on_device_identity: Callable[[MeshStatusFrame], None] | None = None,
         on_disconnect: Callable[[], None] | None = None,
         status_max_age: float | None = None,
+        direct_factory: bool = False,
     ) -> None:
         if not callable(transport_factory):
             raise TypeError("transport_factory must be callable")
@@ -217,12 +248,15 @@ class AwoXMeshSession:
             raise TypeError("credentials must be Credentials")
         if status_max_age is not None and not _valid_timeout(status_max_age):
             raise ValueError("status_max_age must be positive and finite or None")
-        for cb in (on_status, on_mesh_status, on_notification, on_disconnect):
+        for cb in (on_status, on_mesh_status, on_notification, on_disconnect, on_device_identity):
             if cb is not None and not callable(cb):
                 raise TypeError("callbacks must be callable or None")
         self._transport_factory, self._credentials = transport_factory, credentials
+        self._on_device_identity = on_device_identity
         self._devices = dict(devices or {})
-        self._statuses = StatusStore(self._devices, device_models=device_models)
+        self._direct_factory = direct_factory
+        self._mapping_generation: dict[int, int] = {}
+        self._statuses = StatusStore(self._devices, device_models=device_models, direct_factory=direct_factory)
         self._mesh_statuses = {}
         self._secondary_zone_statuses: dict[int, LampStatus] = {}
         self._on_status, self._on_mesh_status = on_status, on_mesh_status
@@ -240,7 +274,6 @@ class AwoXMeshSession:
         self._schedule_locks: dict[int, asyncio.Lock] = {}
         self._time29_lock = asyncio.Lock()
         self._provision_lock = asyncio.Lock()
-        self._provision_attempt: _ProvisioningAttempt | None = None
         self.notifications_received = self.notifications_rejected = (
             self.callback_errors
         ) = 0
@@ -250,6 +283,49 @@ class AwoXMeshSession:
     def connected(self) -> bool:
         """Whether the current session connection is available."""
         return self._connection is not None and self._connection.connected
+
+    def update_device_mapping(
+        self, devices: Mapping[int, str], *, device_models: Mapping[int, str] | None = None
+    ) -> None:
+        """Replace registered identities on the owning event loop, without reconnecting.
+
+        Supply the full mapping (including model metadata; None clears models).
+        Preserve observations for unchanged entries and invalidate changed targets.
+        Queued commands for changed targets fail before writing. Affected
+        response windows fail locally but retain their wire reservation until
+        the existing deadline. Unrelated commands and responses remain active.
+        """
+        devices = dict(devices)
+        new = StatusStore(devices, device_models=device_models, direct_factory=self._direct_factory)
+        old = self._statuses
+        changed = {key for key in old._device_macs.keys() | new._device_macs.keys()
+                   if (old._device_macs.get(key), old._device_models.get(key)) !=
+                      (new._device_macs.get(key), new._device_models.get(key))}
+        if not changed:
+            return
+        new._states.update({k: v for k, v in old._states.items() if k not in changed})
+        self._devices = devices
+        self._statuses = new
+        for key in changed:
+            self._mapping_generation[key] = self._mapping_generation.get(key, 0) + 1
+            self._secondary_zone_statuses.pop(key, None)
+        self._mesh_statuses = {k: v for k, v in self._mesh_statuses.items() if k[0] not in changed}
+
+        for receipt in tuple(self._receipts):
+            if receipt._destination in changed or receipt._target in changed:
+                receipt._invalidate_mapping()
+
+    def _mapping_guard(self, *addresses: int | None) -> Callable[[], None]:
+        """Snapshot only the relevant address generations, before any queue wait."""
+        versions = {address: self._mapping_generation.get(address, 0)
+                    for address in addresses if address is not None}
+
+        def check() -> None:
+            if any(self._mapping_generation.get(address, 0) != version
+                   for address, version in versions.items()):
+                raise DeviceMappingChanged("queued command mapping changed")
+
+        return check
 
     def _clear_observations(self):
         self._statuses.clear()
@@ -302,6 +378,16 @@ class AwoXMeshSession:
             received_at = asyncio.get_running_loop().time()
             is_status = notification.opcode in (0x80, 0x82)
             raw_status = parse_status_variant(notification, received_at=time.monotonic()) if is_status else None
+            if raw_status is not None and self._on_device_identity is not None:
+                key = (raw_status.mesh_id, raw_status.zone_raw)
+                previous = self._mesh_statuses.get(key)
+                self._callback(self._on_device_identity, raw_status)
+                if self._connection is not connection or self._disconnect_serial != disconnect_serial:
+                    return
+                # A synchronous callback can deliver a newer observation first.
+                newer = self._mesh_statuses.get(key)
+                if newer is not None and newer is not previous:
+                    raw_status = None
             if raw_status is not None and not self._statuses._matches_identity(raw_status):
                 raw_status = None
             state = (self._statuses._lamp_view(raw_status, include_secondary=True)
@@ -337,24 +423,20 @@ class AwoXMeshSession:
                 if raw_status is not None:
                     key = (raw_status.mesh_id, raw_status.zone_raw)
                     self._mesh_statuses[key] = raw_status
-                    zone_states = self._statuses._states
                     if state is not None:
                         if state.zone == 1:
-                            zone_states = self._secondary_zone_statuses
-                            zone_states[state.mesh_id] = state
+                            self._secondary_zone_statuses[state.mesh_id] = state
                         else:
                             self._statuses._observe_lamp(state)
                     self._callback(self._on_mesh_status, raw_status)
                     if (
                         self._connection is connection
                         and self._disconnect_serial == disconnect_serial
-                        and state is not None and zone_states.get(state.mesh_id) is state
+                        and state is not None
+                        and (self._secondary_zone_statuses if state.zone == 1
+                             else self._statuses._states).get(state.mesh_id) is state
                     ):
                         self._callback(self._on_status, state)
-            elif notification.opcode == 0x0B and len(notification.payload) >= 2:
-                attempt = self._provision_attempt
-                if attempt is not None and self._connection is attempt.connection:
-                    attempt.mesh_id = int.from_bytes(notification.payload[:2], "little")
             elif notification.opcode == 0x40:
                 value = notification.payload[5]
                 self.last_quiet_result_code = value if value < 128 else value - 256
@@ -441,10 +523,12 @@ class AwoXMeshSession:
         return connection
 
     async def send(self, frame: ExtendedCommand) -> None:
-        """Send one caller-built frame without waiting for a device response."""
+        """Send one caller-built frame; check known targets before the actual write."""
         if not isinstance(frame, ExtendedCommand):
             raise TypeError("frame must be a Frame/ExtendedCommand")
-        await self._current().send_frame(frame)
+        await self._current().send_frame(
+            frame, before_write=self._mapping_guard(frame._mesh_destination)
+        )
 
     async def send_and_track_reply(
         self, frame: ExtendedCommand, opcode: int, *, target: int | None = None,
@@ -459,6 +543,8 @@ class AwoXMeshSession:
         target is the response address, not necessarily a command destination.
         factory=True only permits the proven ID0/FFFF group-write ACK case.
         Do not overlap indistinguishable requests: local receipts are not wire IDs.
+        A mapping change invalidates affected receipts, retaining their selector
+        until expiry. An opaque query has no inferred destination.
         """
         if not isinstance(frame, ExtendedCommand):
             raise TypeError("frame must be a Frame/ExtendedCommand")
@@ -481,18 +567,26 @@ class AwoXMeshSession:
         if _accept is not None and not callable(_accept):
             raise TypeError("_accept must be callable or None")
         connection = self._current()
+        destination = frame._mesh_destination
+        check_mapping = self._mapping_guard(destination, target)
         receipt = Receipt(
-            self, opcode, target, routine, timeout, factory, _accept, lamp_status=_lamp_status
+            self, opcode, target, routine, timeout, factory, _accept,
+            lamp_status=_lamp_status, destination=destination,
         )
 
         def arm():
             if self._connection is not connection:
                 raise ConnectionLost("response window belongs to a replaced connection")
+            check_mapping()
             now = asyncio.get_running_loop().time()
             for pending in tuple(self._receipts):
                 if pending._deadline is not None and now >= pending._deadline:
                     pending._expire()
-                if not pending._future.done() and pending._overlaps(receipt):
+                    continue
+                if (
+                    (pending._mapping_changed or not pending._future.done())
+                    and pending._overlaps(receipt)
+                ):
                     raise RuntimeError(
                         "an overlapping response operation is already pending"
                     )
@@ -522,7 +616,9 @@ class AwoXMeshSession:
         routine: int | None = None, timeout: float = DEFAULT_REPLY_TIMEOUT,
         _on_written: Callable[[], None] | None = None,
         _owner: MeshConnection | None = None,
-    ) -> _ReplyT | None:
+        factory: bool = False,
+        check: Callable[[_ReplyT], bool] | None = None,
+    ) -> Result[_ReplyT]:
         """Validate before consuming a reply, serialize only convenience calls.
 
         Each reply window starts after its GATT write completes.
@@ -531,8 +627,10 @@ class AwoXMeshSession:
         if not _valid_timeout(timeout):
             raise ValueError("timeout must be positive and finite")
         owner = self._current() if _owner is None else _owner
+        check_mapping = self._mapping_guard(frame._mesh_destination, target)
         async with self._reply_lock(opcode, target, routine):
             self._require_same_connection(owner)
+            check_mapping()
             decoded: list[_ReplyT] = []
 
             def accept(notification: ExtendedNotification) -> bool:
@@ -542,22 +640,28 @@ class AwoXMeshSession:
 
             receipt = await self.send_and_track_reply(
                 frame, opcode, target=target, routine=routine,
-                timeout=timeout, _accept=accept,
+                timeout=timeout, _accept=accept, factory=factory,
             )
             if _on_written is not None:
                 _on_written()
             notification = await receipt.wait()
-            return decoded[0] if notification is not None else None
+            return receipt._result(decoded[0] if notification is not None else None, check)
+
+    def _status_query(self, destination: int) -> ExtendedCommand:
+        """Share ordinary query encoding; allow zero only on a direct factory session."""
+        if self._direct_factory and type(destination) is int and destination == 0:
+            return addressed_query(0, 0x0A)
+        return status_query(destination)
 
     async def request_status(self, destination: int) -> None:
         """Write ONE 0x0A status request to an explicit mesh destination.
 
-        Accepts lamp and group addresses or 0xFFFF for broadcast. This only
-        confirms the GATT write; receive status notifications independently
+        Accepts lamp and group addresses or 0xFFFF for broadcast; zero only
+        in a direct_factory session. This only confirms the GATT write; receive status notifications independently
         via ``get_status(mesh_id)`` or ``states``. There is no response wait,
         automatic retry or command replay after reconnect.
         """
-        await self.send(status_query(destination))
+        await self.send(self._status_query(destination))
 
     async def read_status(self, mesh_id: int, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[LampStatus]:
         """Send one addressed 0x0A request and wait for a new status observation.
@@ -573,31 +677,33 @@ class AwoXMeshSession:
         if not _valid_timeout(timeout):
             raise ValueError("timeout must be positive and finite")
         owner = self._current()
+        check_mapping = self._mapping_guard(mesh_id)
         async with self._reply_lock(0x80, mesh_id):
             self._require_same_connection(owner)
+            check_mapping()
             receipt = await self.send_and_track_reply(
-                status_query(mesh_id), 0x80, target=mesh_id, timeout=timeout,
+                self._status_query(mesh_id), 0x80, target=mesh_id, timeout=timeout,
                 _lamp_status=True,
             )
             response = receipt._observed_status if await receipt.wait() is not None else None
-            return Result._from_response(response)
+            return receipt._result(response)
 
     async def _write_control_destination(self, destination, command_le, payload):
         """Send a single control command to the explicitly supplied destination."""
-        if not _valid_mesh_destination(destination):
+        if not _valid_mesh_destination(destination, allow_zero=self._direct_factory):
             raise ValueError("destination must be a nonzero 16-bit address")
         await self.send(control(destination, command_le, payload))
 
     async def read_mesh_groups(self, destination: int, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[groups.MeshGroupMembership]:
         """Read the full current membership list, never replay across reconnects."""
-        response = await self._read(
+        return await self._read(
             groups.get_mesh_groups(destination),
             0x08,
             groups.parse_mesh_groups_get,
             target=destination,
             timeout=timeout,
+            check=lambda value: value.success,
         )
-        return Result._from_response(response)
 
     async def write_mesh_groups(self, destination: int, addresses: list[int] | tuple[int, ...]) -> None:
         """Replace group list once, without an acknowledgement wait."""
@@ -607,14 +713,17 @@ class AwoXMeshSession:
         self, destination: int, addresses: list[int] | tuple[int, ...], *, timeout: float = DEFAULT_REPLY_TIMEOUT
     ) -> Result[groups.MeshGroupSetResponse]:
         """Replace memberships and return the addressed 0x0C ACK, if observed."""
-        response = await self._read(
+        if destination == 0 and not self._direct_factory:
+            raise ValueError("ID0 requires explicit direct factory session")
+        return await self._read(
             groups.set_mesh_groups(destination, addresses),
             0x0C,
             groups.parse_mesh_groups_set_result,
+            factory=self._direct_factory and destination == 0,
             target=destination,
             timeout=timeout,
+            check=lambda value: value.success,
         )
-        return Result._from_response(response, lambda value: value.success)
 
     async def read_power_cut_mode(self, destination: int, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[power_cut.PowerCutConfiguration]:
         """Read a stored configuration on this *current* mesh connection.
@@ -622,14 +731,13 @@ class AwoXMeshSession:
         Never replay across reconnects. Missing replies have success=False and response=None. The 0x43
         address field is checked, but is not authenticated device provenance.
         """
-        response = await self._read(
+        return await self._read(
             power_cut.power_cut_get_mode(destination),
             0x43,
             power_cut.parse_power_cut_get_mode,
             target=destination,
             timeout=timeout,
         )
-        return Result._from_response(response)
 
     async def write_power_cut_mode(self, destination: int, mode: str, scene: bytes | None = None) -> None:
         """Write one 0x42 mode without an ACK wait."""
@@ -639,23 +747,23 @@ class AwoXMeshSession:
         self, destination: int, mode: str, scene: bytes | None = None, *, timeout: float = DEFAULT_REPLY_TIMEOUT
     ) -> Result[power_cut.PowerCutSetResponse]:
         """Write 0x42 and return the decoded matching ACK, if observed."""
-        response = await self._read(
+        return await self._read(
             power_cut.power_cut_set_mode(destination, mode, scene),
             0x42, power_cut.parse_power_cut_set, target=destination, timeout=timeout,
+            check=lambda value: value.success,
         )
-        return Result._from_response(response, lambda value: value.success)
 
     async def read_schedule_part(self, destination: int, routine_id: int, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[schedule.SchedulePart]:
         """Request one specified 0x35 routine and decode its response, if received."""
-        response = await self._read(
+        return await self._read(
             schedule.schedule_get(destination, routine_id),
             0x35,
             schedule.parse_schedule_read,
             target=destination,
             routine=routine_id,
             timeout=timeout,
+            check=lambda value: value.valid,
         )
-        return Result._from_response(response, lambda value: value.valid)
 
     async def set_schedule_part(self, destination: int, part: schedule.ScheduleWritePart) -> None:
         """One raw 0x33 schedule write; the caller owns any follow-up."""
@@ -673,17 +781,17 @@ class AwoXMeshSession:
         Each part has its own reply timeout after its GATT write. An error in
         the first part does not trigger the second request. No device state is changed.
         """
-        if property_name not in schedule.SCHEDULE_SINGLE_READS and property_name not in schedule.SCHEDULE_PAIRS:
-            raise ValueError("unknown schedule property")
+        routine_ids = schedule.schedule_routine_ids(property_name, slot=slot)
         if not _valid_timeout(timeout):
             raise ValueError("timeout must be positive and finite")
-        pair = schedule.SCHEDULE_PAIRS.get(property_name)
-        start_routine = pair[0] if pair is not None else schedule._single_routine(property_name, slot)
+        paired = len(routine_ids) == 2
         owner = self._current()
+        check_mapping = self._mapping_guard(destination)
         async with self._schedule_lock(destination):
             self._require_same_connection(owner)
 
             async def one(routine_id):
+                check_mapping()
                 return await self._read(
                     schedule.schedule_get(destination, routine_id),
                     0x35, schedule.parse_schedule_read,
@@ -691,12 +799,13 @@ class AwoXMeshSession:
                     timeout=timeout, _owner=owner,
                 )
 
-            first = await one(start_routine)
+            first_result = await one(routine_ids[0])
+            first = first_result.response
             if first is None:
                 return Result(False, None)
-            end = await one(pair[1]) if pair is not None and first.valid else None
+            end = (await one(routine_ids[1])).response if paired and first.valid else None
             response = schedule.ScheduleRead(destination, property_name, first, end, slot=slot)
-            return Result(response.complete, response)
+            return Result(response.complete, response, None if paired else first_result.response_time)
 
     async def _set_schedule(
         self, destination: int, property_name: str, start,
@@ -708,27 +817,28 @@ class AwoXMeshSession:
         Outgoing 5/7 and 6/8 parts use APK 0x10/0x11 markers. Neither
         GATT success nor a positive ACK proves that persistent settings work.
         """
-        if property_name not in schedule.SCHEDULE_SINGLE_READS and property_name not in schedule.SCHEDULE_PAIRS:
-            raise ValueError("unknown schedule property")
+        routine_ids = schedule.schedule_routine_ids(property_name, slot=slot)
         if type(start) is not schedule.ScheduleWritePart:
             raise TypeError("start must be ScheduleWritePart")
         if not _valid_timeout(timeout, maximum=120):
             raise ValueError("timeout must be positive and at most 120 seconds")
-        paired = property_name in schedule.SCHEDULE_PAIRS
+        paired = len(routine_ids) == 2
         if paired:
             if type(end) is not schedule.ScheduleWritePart:
                 raise TypeError("end must be ScheduleWritePart")
-            if (start.routine_id, end.routine_id) != schedule.SCHEDULE_PAIRS[property_name]:
+            if (start.routine_id, end.routine_id) != routine_ids:
                 raise ValueError("start/end routine IDs do not match property")
-            start = schedule.ScheduleWritePart(start.settings[:9] + b"\x10")
-            end = schedule.ScheduleWritePart(end.settings[:9] + b"\x11")
-        elif start.routine_id != schedule._single_routine(property_name, slot) or end is not None:
+            start = schedule.ScheduleWritePart(start.configuration_bytes + b"\x10")
+            end = schedule.ScheduleWritePart(end.configuration_bytes + b"\x11")
+        elif start.routine_id != routine_ids[0] or end is not None:
             raise ValueError("single schedule requires its routine and no end")
         owner = self._current()
+        check_mapping = self._mapping_guard(destination)
         async with self._schedule_lock(destination):
             self._require_same_connection(owner)
 
             async def one(part, *, on_written=None):
+                check_mapping()
                 return await self._read(
                     schedule.schedule_set(destination, part), 0x33,
                     schedule.parse_schedule_set, target=destination,
@@ -736,7 +846,8 @@ class AwoXMeshSession:
                     _on_written=on_written, _owner=owner,
                 )
 
-            first = await one(start)
+            first_result = await one(start)
+            first = first_result.response
             end_sent = False
             second = None
 
@@ -745,11 +856,11 @@ class AwoXMeshSession:
                 end_sent = True
 
             if paired and first is not None and first.requires_followup:
-                second = await one(end, on_written=mark_end_sent)
+                second = (await one(end, on_written=mark_end_sent)).response
             response = schedule.ScheduleWriteResult(
                 destination, property_name, first, second, end_sent, slot=slot
             )
-            return Result(response.complete, response)
+            return Result(response.complete, response, None if paired else first_result.response_time)
 
     async def read_timer(self, destination: int, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[schedule.ScheduleRead]:
         """Read-only APK countdown timer (0x35, routine 2), once.
@@ -784,7 +895,7 @@ class AwoXMeshSession:
 
     async def write_timer(self, destination: int, settings: schedule.ScheduleWritePart) -> None:
         """Write timer routine 2 without waiting for a device ACK."""
-        await self._write_single_schedule(destination, settings, schedule.SCHEDULE_SINGLE_READS["timer"])
+        await self._write_single_schedule(destination, settings, schedule.schedule_routine_ids("timer")[0])
 
     async def set_timer(self, destination: int, settings: schedule.ScheduleWritePart, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[schedule.ScheduleWriteResult]:
         """Write exactly one APK 0x33 timer routine 2; possible persistent change.
@@ -797,7 +908,7 @@ class AwoXMeshSession:
 
     async def write_program(self, destination: int, settings: schedule.ScheduleWritePart, *, slot: int = 1) -> None:
         """Write one program slot without waiting for a device ACK."""
-        await self._write_single_schedule(destination, settings, schedule._program_routine(slot))
+        await self._write_single_schedule(destination, settings, schedule.schedule_routine_ids("program", slot=slot)[0])
 
     async def set_program(self, destination: int, settings: schedule.ScheduleWritePart, *, slot: int = 1, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[schedule.ScheduleWriteResult]:
         """Write one program slot (0x33, routine 3 or 4) and await its ACK.
@@ -827,15 +938,15 @@ class AwoXMeshSession:
         Result.response contains PresenceRead, or None on timeout.
         No activation, scheduling, retries or clock synchronization.
         """
-        response = await self._read(
+        return await self._read(
             presence.presence_get(destination),
             0x3C,
             presence.parse_presence_read,
             target=destination,
             routine=1,
             timeout=timeout,
+            check=lambda value: value.valid,
         )
-        return Result._from_response(response, lambda value: value.valid)
 
     async def write_presence_simulator(self, destination: int, settings: presence.PresenceWritePart) -> None:
         """Send one 0x3B presence configuration without awaiting a device ACK."""
@@ -850,30 +961,28 @@ class AwoXMeshSession:
         read. A positive 0x00 ACK is not proof of stored values/execution.
         This call does not toggle, retry, read back or restore automatically.
         """
-        response = await self._read(
+        return await self._read(
             presence.presence_set(destination, settings), 0x3B,
             presence.parse_presence_set, target=destination, routine=1,
             timeout=timeout,
+            check=lambda value: value.success,
         )
-        return Result._from_response(response, lambda value: value.success)
 
     async def read_pir_settings(self, destination: int, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[pir.PirSettings]:
         """0x12 addressed query; reply has no source address or request ID."""
         # No response target: serialize all 0x12 PIR reads across destinations.
-        response = await self._read(
+        return await self._read(
             pir.pir_settings_get(destination), 0x12,
             lambda reply: pir.PirSettings.decode(reply[1:10]), timeout=timeout,
         )
-        return Result._from_response(response)
 
     async def read_pir_luminosity_raw(self, destination: int, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[int]:
         """0x13 addressed query; returns Result containing raw 0..255, not lux."""
         # A short reply raises IndexError in the decoder and is not consumed.
-        response = await self._read(
+        return await self._read(
             pir.pir_luminosity_get(destination), 0x13,
             lambda reply: reply[1], timeout=timeout,
         )
-        return Result._from_response(response)
 
     async def set_pir_settings(self, settings: pir.PirSettings) -> None:
         """Send one unaddressed 0x11 PIR configuration. No device ACK is awaited."""
@@ -982,7 +1091,7 @@ class AwoXMeshSession:
             notification = await receipt.wait()
         response = (clock.parse_time29_ack(notification)
                 if notification is not None else None)
-        return Result._from_response(response, lambda value: value.success)
+        return receipt._result(response, lambda value: value.success)
 
     async def set_mesh_credentials(self, name: str | bytes, password: str | bytes) -> None:
         """Write the supplied mesh name and password to the current connection.
@@ -1010,28 +1119,37 @@ class AwoXMeshSession:
         groups: list[int] | tuple[int, ...] | None = None,
         timeout: float = 20.0,
         provisioning_byte: int | None = None,
+        disconnect_timeout: float | None = None,
     ) -> provisioning.ProvisioningResult:
         """Direct-device provisioning: optional 0C write, Pair07, 03, 04, 83.
 
-        Use a session connected directly to the *factory device*. The caller
+        Use a session connected directly to the target device. The caller
         must supply its current login credentials and advertising metadata.
+        Current and destination credentials may be identical; the full sequence
+        is still sent. The direct_factory option scopes ID0 operations, not
+        the choice of credentials.
         Use this direct session exclusively for provisioning until the attempt ends.
         A known 0xA0 provisioning byte skips 03/04 as in the observed APK.
         An unobserved 0x83 yields completed=False; it is NOT safe to retry
         automatically. ``timeout`` (seconds, default 20; max 60) limits only
         the final 0x83 completion-reply window, NOT the complete provisioning
         attempt. Previous group, credential, Pair07 and network operations have
-        separate transport/read deadlines. The direct connection closes after
-        every attempted provisioning sequence, including errors. No pause,
-        retry or rollback.
+        separate transport/read deadlines. Cleanup of the original connection
+        is attempted after the sequence, including errors. disconnect_timeout
+        optionally limits the cleanup wait in seconds (positive and finite);
+        None keeps the ordinary disconnect behavior. Expiry raises TimeoutError:
+        cleanup can continue and a new connection remains blocked until it
+        succeeds. No pause, retry or rollback.
         This method uses the normal session transport and reply tracking.
         """
-        if type(mesh_id) is not int or not 0 <= mesh_id <= 0xFFFF or 0x8000 <= mesh_id <= 0x80FF or mesh_id == 0xFFFF:
+        if not _valid_device_address(mesh_id, allow_zero=True):
             raise ValueError("mesh_id must be a device ID (factory 0 allowed)")
         if not isinstance(settings, provisioning.ProvisioningSettings):
             raise TypeError("settings must be ProvisioningSettings")
         if not _valid_timeout(timeout, maximum=60):
             raise ValueError("timeout must be positive and <=60 seconds")
+        if disconnect_timeout is not None and not _valid_timeout(disconnect_timeout):
+            raise ValueError("disconnect_timeout must be positive and finite or None")
         if provisioning_byte is not None and (type(provisioning_byte) is not int or not 0 <= provisioning_byte <= 255):
             raise ValueError("provisioning_byte must be 0..255 or None")
         from .groups import set_mesh_groups as build_group_write
@@ -1040,11 +1158,12 @@ class AwoXMeshSession:
         settings.network_frame()
         key_frame = provisioning.build_network_key(settings.network_key)
         owner = self._current()
+        check_mapping = self._mapping_guard(mesh_id)
         async with self._provision_lock:
+            check_mapping()
             if self._current() is not owner:
                 raise ConnectionLost("provisioning belongs to a replaced connection")
             attempt = _ProvisioningAttempt(self, owner)
-            self._provision_attempt = attempt
             token = _provision_scope.set(attempt)
             try:
                 if group_frame is not None:
@@ -1060,13 +1179,13 @@ class AwoXMeshSession:
                     raise RuntimeError("credential update did not return Pair07; outcome unknown")
                 if provisioning_byte == 0xA0:
                     self._current()
-                    return provisioning.ProvisioningResult(False, attempt.mesh_id)
+                    return provisioning.ProvisioningResult(False, None)
                 await self.set_network_parameters(settings)
-                confirmed = False
+                completion: ExtendedNotification | None = None
 
-                def accept_completion(_notification: ExtendedNotification) -> bool:
-                    nonlocal confirmed
-                    confirmed = True
+                def accept_completion(notification: ExtendedNotification) -> bool:
+                    nonlocal completion
+                    completion = notification
                     return True
 
                 receipt = await self.send_and_track_reply(
@@ -1076,16 +1195,24 @@ class AwoXMeshSession:
                     completed = await receipt.wait()
                 except ConnectionLost:
                     # The key write succeeded and its reply was captured before link loss.
-                    if not confirmed:
+                    if completion is None:
                         raise
-                    return provisioning.ProvisioningResult(True, attempt.mesh_id)
-                return provisioning.ProvisioningResult(completed is not None, attempt.mesh_id)
+                    completed = completion
+                return provisioning.ProvisioningResult(
+                    completed is not None,
+                    int.from_bytes(completed.payload[:2], "little")
+                    if completed is not None and len(completed.payload) >= 2 else None,
+                )
             finally:
-                self._provision_attempt = None
                 try:
                     # The original connection may have changed credentials during setup.
                     if self._owns_session_connection(owner):
-                        await self.disconnect()
+                        if disconnect_timeout is None:
+                            await self.disconnect()
+                        else:
+                            await _await_operation_with_timeout(
+                                self.disconnect(wait_for_cleanup=True), timeout=disconnect_timeout,
+                            )
                 finally:
                     _provision_scope.reset(token)
 

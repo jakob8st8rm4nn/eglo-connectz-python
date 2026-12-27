@@ -6,6 +6,10 @@ from dataclasses import dataclass, field
 from .crypto import aes_att_encryption
 
 
+class CredentialsRejected(ValueError):
+    """The device explicitly rejected login with pairing response 0x0E."""
+
+
 @dataclass(frozen=True)
 class Credentials:
     """User-supplied mesh credentials; excluded from the default repr."""
@@ -59,7 +63,7 @@ def derive_session_key(
     if not response:
         raise ValueError("empty login response")
     if response[0] == 0x0E:
-        raise ValueError("device rejected mesh credentials (0x0E)")
+        raise CredentialsRejected("device rejected mesh credentials (0x0E)")
     if response[0] != 0x0D or len(response) < 9:
         raise ValueError("unexpected login response")
     return aes_att_encryption(_secret(name, password), client_random + response[1:9])

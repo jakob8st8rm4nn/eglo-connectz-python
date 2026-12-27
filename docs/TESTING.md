@@ -25,6 +25,11 @@ independent proof of the APK implementation. APK-derived exact-byte fixtures and
 Async cases cover replies during writes, expiry without waiting, optional waits,
 disconnection, local cancellation, cleanup ownership, stale callbacks, login
 rejection, schedule continuation and absence of hidden retransmission.
+Additional cases exercise unfiltered status of unknown identities, mapping
+changes inside callbacks during live operations across sessions, stale queued
+commands, invalidated reply reservations and unaffected devices, direct address-zero status and
+group acknowledgement, provisioning completion addresses, and validation of
+lamp group writes without restricting the raw protocol codec.
 
 Offline example execution is not a hardware confirmation. No automated tests
 operate real cloud endpoints or Bluetooth devices. Hardware investigations and

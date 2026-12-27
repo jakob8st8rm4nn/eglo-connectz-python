@@ -391,12 +391,12 @@ class ProvisionWorkflow(unittest.IsolatedAsyncioTestCase):
                     try:
                         await asyncio.wait_for(wait_until_written(), 1)
                         for opcode in replies:
-                            first.emit(opcode, bytes.fromhex('7856') if opcode == 0x0B else bytes(19))
+                            first.emit(opcode, bytes.fromhex('bc9a') if opcode == 0x0B else bytes.fromhex('7856'))
                         first.loss()
                         if replies:
                             result = await asyncio.wait_for(job, 1)
                             self.assertTrue(result.completed)
-                            self.assertEqual(result.mesh_id, 0x5678 if 0x0B in replies else None)
+                            self.assertEqual(result.mesh_id, 0x5678)
                         else:
                             with self.assertRaises(ConnectionLost):
                                 await asyncio.wait_for(job, 1)
@@ -422,7 +422,7 @@ class ProvisionWorkflow(unittest.IsolatedAsyncioTestCase):
                     self.transport.emit(0x0C, b'\xff\xff\x00')
                 elif cmd[0] == 0x04:
                     self.transport.emit(0x0B, bytes((0x78, 0x56)))
-                    self.transport.emit(0x83, bytes(19))
+                    self.transport.emit(0x83, bytes.fromhex("7856"))
         self.transport.write = write
         result = await self.mesh.provision(0, self.settings, groups=(0x8000, 0x8001), timeout=.2)
         self.assertTrue(result.completed)

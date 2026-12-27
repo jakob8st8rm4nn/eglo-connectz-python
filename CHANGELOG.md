@@ -1,5 +1,40 @@
 # Changelog
 
+## [1.7.0] - 2026-12-27
+
+**Provisioning and authentication**
+
+- Expose explicit pairing response `0x0E` as `CredentialsRejected`, a `ValueError` subclass.
+- Support explicitly scoped `direct_factory=True` sessions with one device at address zero, including lamp status queries, controls and acknowledged group writes. Accept direct factory group acknowledgements with source address zero or broadcast.
+- Return the raw assigned address from the `0x83` provisioning completion payload in `ProvisioningResult.mesh_id` instead of looking for a separate `0x0B` notification. Completion does not establish a valid, unique device address or successful device operation.
+- Add an optional `disconnect_timeout` to `provision()` to bound the cleanup wait independently of the completion-reply timeout. Retain connection ownership until cleanup finishes.
+- Clarify and test full provisioning with unchanged credentials, the distinct `0xA0` branch, direct-device ownership and the absence of automatic retries or rollback.
+
+**Device identity and session safety**
+
+- Expose unfiltered structural status identity observations via `on_device_identity`, including unknown or conflicting identities, before applying configured device filters.
+- Add live `update_device_mapping()` with atomic validation, selective cache invalidation and invalidation of obsolete individual target handles. Allow unrelated operations to continue during mapping changes.
+- Protect queued writes and multi-command follow-ups from obsolete target mappings. Expose `DeviceMappingChanged` separately from transport loss; invalidate affected receipts without reusing their reply selectors before the original deadline.
+- Handle mapping updates inside identity callbacks without publishing stale status, and validate individual addresses, model mappings and device identities consistently.
+- Expose `status_mac_tail()` and `matches_device_mac()` for comparing transmitted MAC suffixes with known device addresses.
+
+**Mesh groups**
+
+- Expose `MAX_LAMP_GROUPS`, `is_valid_group_address()` and `validate_lamp_groups()`. Validate complete lamp membership lists for both acknowledged and send-only writes: zero to seven distinct addresses in `0x8000–0x80FF`, preserving order. Keep generic group-list codecs and raw response decoding unrestricted by lamp-specific limits.
+- Expose the raw group-read `status_code` and `success` on `MeshGroupMembership`. Distinguish a successful empty membership list from a negative or missing response; preserve decoded addresses and status even when `Result.success` is false.
+
+**Reply tracking and protocol helpers**
+
+- Add `Result.response_time` in seconds from GATT write completion to matching reply capture. Report zero for replies captured during the write and `None` where no single reply time is available. Preserve existing timeout behavior.
+- Expose `schedule_routine_ids()`, `SchedulePart.clock_time` and normalized `configuration_bytes` on schedule and presence write parts. Reuse these helpers for routine routing and configuration comparisons.
+- Expose `is_valid_power_cut_scene()` and `is_valid_timezone_rule()`; reuse protocol validation for scene encoding and timezone formatting/encoding. Preserve unrecognized raw readback data.
+
+**Documentation, examples and tests**
+
+- Add dedicated protocol-format, lighting-behavior, mesh-group-behavior and PIR-behavior documentation. Reorganize and update the provisioning, routine, advertisement, device-feature, architecture, command-reference and Python API documentation to match the current implementation.
+- Update the README files, API examples and inline documentation for group validation and read results, timezone validation, provisioning address handling, bounded cleanup and reply tracking.
+- Extend offline regression coverage for dynamic mappings, status identity, factory operations, provisioning, lamp-group validation, protocol helpers and reply timing.
+
 ## [1.6.0] - 2026-12-16
 
 - Expose the original AwoX HomeControl friendly names for all 48 registered models through `AwoXModel.friendly_name`.

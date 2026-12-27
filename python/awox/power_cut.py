@@ -56,11 +56,24 @@ def power_cut_hs_scene(brightness_percent: int, hue_degrees: float, saturation_p
     return bytes((3, brightness, *hsv_to_native(hue_degrees, saturation_percent / 100)))
 
 
-def _validate_scene(scene: bytes | None) -> None:
+def _validate_scene(scene: object) -> None:
     if not isinstance(scene, bytes) or len(scene) != 4:
         raise ValueError("scene mode requires four encoded scene bytes")
     if scene[0] not in (1, 3):
         raise ValueError("unrecognized scene light-mode flag")
+
+
+def is_valid_power_cut_scene(scene: object) -> bool:
+    """Whether the four-byte scene has a supported writable light-mode flag.
+
+    The remaining bytes are kept as-is, including unknown settings. This
+    checks the known wire layout, not whether the scene has been saved.
+    """
+    try:
+        _validate_scene(scene)
+    except ValueError:
+        return False
+    return True
 
 
 def power_cut_scene_with_changes(
@@ -116,19 +129,14 @@ class PowerCutConfiguration:
             return False
         if mode != "scene":
             return scene is None
-        try:
-            _validate_scene(scene)
-        except ValueError:
-            return False
-        return self.scene_bytes == scene
+        return is_valid_power_cut_scene(scene) and self.scene_bytes == scene
 
     @property
     def scene_settings(self) -> LightSettings | None:
         """Known active WHITE/COLOR scene or None if not interpretable."""
         if (
             self.mode != "scene"
-            or len(self.scene_bytes) != 4
-            or self.scene_bytes[0] not in (0x01, 0x03)
+            or not is_valid_power_cut_scene(self.scene_bytes)
         ):
             return None
         return decode_light_settings(self.scene_bytes)

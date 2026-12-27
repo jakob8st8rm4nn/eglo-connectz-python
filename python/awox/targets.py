@@ -17,7 +17,10 @@ from .schedule import SchedulePart, ScheduleRead, ScheduleWritePart, ScheduleWri
 from .presence import PresenceRead, PresenceWritePart, PresenceSetResponse
 from .pir import PirSettings
 from .result import Result
-from ._validation import DEFAULT_REPLY_TIMEOUT, _valid_mesh_destination
+from ._validation import (
+    DEFAULT_REPLY_TIMEOUT, _valid_mesh_destination, validate_lamp_groups,
+    DeviceMappingChanged,
+)
 from .lighting import color_payload_native, hs_to_native, rgb_to_native
 from .lighting import DEFAULT_TRANSITION_MS
 from .lighting import _candle_payload, _color_cycle_payload, _scene_payload
@@ -37,9 +40,9 @@ class MeshTarget:
     polling, automatic unicast fan-out or group-specific callbacks are added.
     """
 
-    def __init__(self, mesh: AwoXMeshSession, destination: int) -> None:
-        if not _valid_mesh_destination(destination):
-            raise ValueError("destination must be a nonzero 16-bit address")
+    def __init__(self, mesh: AwoXMeshSession, destination: int, *, _allow_zero: bool = False) -> None:
+        if not _valid_mesh_destination(destination, allow_zero=_allow_zero and mesh._direct_factory):
+            raise ValueError("destination must be a nonzero 16-bit address (or direct factory zero)")
         self._mesh = mesh
         self._destination = destination
 
@@ -180,6 +183,17 @@ class MeshTarget:
 class Lamp(MeshTarget):
     """Registered individual target; no independent connection or state copy."""
 
+    def __init__(self, mesh, destination):
+        super().__init__(mesh, destination, _allow_zero=True)
+        self._mapping_version = mesh._mapping_generation.get(destination, 0)
+
+    @property
+    def destination(self) -> int:
+        if (self._destination not in self._mesh._devices or
+                self._mapping_version != self._mesh._mapping_generation.get(self._destination, 0)):
+            raise DeviceMappingChanged("individual target mapping changed; obtain a new target")
+        return self._destination
+
     @property
     def mesh_id(self) -> int:
         """Registered mesh ID of this individual lamp."""
@@ -205,23 +219,23 @@ class Lamp(MeshTarget):
     async def read_mesh_groups(self, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[MeshGroupMembership]:
         """Read the entire stored group list with a single addressed 0x08 query.
 
-        Result.response=None means no valid reply, NOT an empty membership list. The returned
-        object's group_addresses is a tuple of group IDs; raw_response is
-        retained. Address matching is not cryptographic device attribution.
+        Result.response=None means no decoded reply, NOT an empty membership list.
+        Only status zero succeeds; negative replies preserve status_code,
+        group_addresses and raw_response. Address matching is not cryptographic device attribution.
         """
         return await self._mesh.read_mesh_groups(self.destination, timeout=timeout)
 
     async def write_mesh_groups(self, groups: list[int] | tuple[int, ...]) -> None:
-        """Replace the full group list without waiting for a device reply."""
-        await self._mesh.write_mesh_groups(self.destination, groups)
+        """Replace the validated lamp group list without waiting for a device reply."""
+        await self._mesh.write_mesh_groups(self.destination, validate_lamp_groups(groups))
 
     async def set_mesh_groups(self, groups: list[int] | tuple[int, ...], *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[MeshGroupSetResponse]:
-        """REPLACE ALL memberships with a single 0x0C command.
+        """REPLACE ALL lamp memberships with one 0x0C command (0..7 distinct groups).
 
         A result with success=True is a device ACK, NOT verified persistence;
         use read_mesh_groups() separately to check stored data. Result.response=None means no answer. No retry or automatic rollback.
         """
-        return await self._mesh.set_mesh_groups(self.destination, groups, timeout=timeout)
+        return await self._mesh.set_mesh_groups(self.destination, validate_lamp_groups(groups), timeout=timeout)
 
     async def read_power_cut_mode(self, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[PowerCutConfiguration]:
         """Read the stored power-cut mode, without changing the setting.

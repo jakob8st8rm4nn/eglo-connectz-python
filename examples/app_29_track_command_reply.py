@@ -11,7 +11,7 @@ Do NOT call it as well: send_and_track_reply() already sends the frame once.
 """
 
 import asyncio
-from awox import AwoXMeshSession, ESPHomeProxy, Credentials
+from awox import AwoXMeshSession, ESPHomeProxy, Credentials, validate_lamp_groups
 from awox.groups import set_mesh_groups, parse_mesh_groups_set_result
 
 # Edit the settings in your local copy; keep credentials private.
@@ -36,12 +36,20 @@ async def main():
             lamp = mesh.lamp(MESH_ID)
             original = await lamp.read_mesh_groups(timeout=15)
             if not original.success or original.response is None:
-                print("No group-list response; nothing was written.")
+                print("Group-list read unsuccessful; nothing was written.")
                 return
-            print("Groups before write:", original.response.group_addresses)
+            print("Groups before write:", original.response.group_addresses,
+                  "reply time (seconds):", original.response_time)
+            # Decoding preserves unusual device values; do not write them back
+            # through the generic encoder without validating lamp memberships.
+            try:
+                addresses = validate_lamp_groups(original.response.group_addresses)
+            except ValueError as exc:
+                print("Group list is not writable as lamp memberships:", exc)
+                return
 
             # The builder creates a frame; send_and_track_reply sends it once.
-            frame = set_mesh_groups(MESH_ID, original.response.group_addresses)
+            frame = set_mesh_groups(MESH_ID, addresses)
             receipt = await mesh.send_and_track_reply(
                 frame, 0x0C, target=MESH_ID, timeout=15.0,
             )
@@ -56,7 +64,7 @@ async def main():
             # Readback shows observed membership; the reply alone does not.
             readback = await lamp.read_mesh_groups(timeout=15)
             print("Groups after write:",
-                  readback.response.group_addresses if readback.success and readback.response is not None else "no response")
+                  readback.response.group_addresses if readback.success and readback.response is not None else "read unsuccessful")
 
 
 if __name__ == "__main__":

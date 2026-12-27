@@ -79,6 +79,17 @@ class GroupCodecTests(unittest.TestCase):
         self.assertEqual(parsed.group_addresses, (0x0080, 0x80FE, 0x8100))
         self.assertEqual(parsed.raw_response, raw)
 
+    def test_read_status_is_decoded_without_losing_raw_data(self):
+        for code in (0x00, 0x94, 0xC0, 0xFE):
+            with self.subTest(status=code):
+                raw = bytes.fromhex('0861d3') + bytes((code, 2)) + bytes.fromhex('00800080') + b'unchanged'
+                parsed = parse_mesh_groups_get(raw)
+                self.assertEqual(parsed.mesh_id, 0xD361)
+                self.assertEqual(parsed.status_code, code)
+                self.assertIs(parsed.success, code == 0)
+                self.assertEqual(parsed.group_addresses, (0x8000, 0x8000))
+                self.assertEqual(parsed.raw_response, raw)
+
     def test_empty_reply_and_truncated_or_wrong_opcode(self):
         parsed = parse_mesh_groups_get(bytes.fromhex('0861d30000'))
         self.assertEqual(parsed.group_addresses, ())

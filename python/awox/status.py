@@ -19,7 +19,7 @@ from ._numeric import value_to_percentage
 from .lighting import (APP_MIN_BRIGHTNESS_NATIVE, APP_MAX_BRIGHTNESS_NATIVE,
                        MIN_MIREDS, MAX_MIREDS, mired_from_percent, percent_from_mired,
                        _kelvin_from_mired, _hs_from_native, _rgb_from_hs)
-from ._validation import _validate_received_at, _valid_mesh_destination, is_valid_unicast_mesh_id
+from ._validation import _validate_received_at, _valid_mesh_destination, _valid_device_address
 from .model_properties import (
     _is_light_model, _is_light_model_name, lookup_dual_zone_properties, lookup_model_properties,
 )
@@ -127,10 +127,10 @@ def _packet_light_model(product_code: bytes) -> bool | None:
     return _is_light_model(bytes((product_code[1] & ~0x10, product_code[0])))
 
 
-def _is_supported_da_d_lamp(frame: MeshStatusFrame) -> bool:
+def _is_supported_da_d_lamp(frame: MeshStatusFrame, *, direct_factory: bool = False) -> bool:
     return (
         frame.layout == "da.d"
-        and is_valid_unicast_mesh_id(frame.mesh_id)
+        and _valid_device_address(frame.mesh_id, allow_zero=direct_factory)
         and frame.mac_tail_reversed != bytes(4)
         and frame.raw_response[6:8] != bytes(2)
         and _packet_light_model(frame.raw_response[6:8]) is True
@@ -166,18 +166,46 @@ def _lamp_status_from_frame(
     )
 
 
-def _mac_tail_reversed(mac: str) -> bytes:
+def _status_mac_key(mac: object, *, full: bool) -> bytes:
     if not isinstance(mac, str) or _MAC.fullmatch(mac) is None:
         raise ValueError("expected a six-byte Bluetooth MAC")
-    return bytes.fromhex(mac.replace(":", ""))[2:][::-1]
+    data = bytes.fromhex(mac.replace(":", ""))
+    return data if full else data[2:][::-1]
+
+
+def status_mac_tail(mac: str) -> bytes:
+    """Return the last four address bytes in compact status wire order.
+
+    Accept six colon-separated hexadecimal octets, case-insensitively.
+    Raise ValueError on an invalid address. Equal tails are not proof that
+    two full Bluetooth addresses identify the same device.
+    """
+    return _status_mac_key(mac, full=False)
+
+
+def matches_device_mac(observed_mac: object, expected_mac: object, *, full: bool = True) -> bool:
+    """Compare status/advertisement identity against a known Bluetooth MAC.
+
+    For full observations, compare all six address bytes. Only pass
+    full=False for compact status frames whose first two octets were
+    reconstructed. Malformed or absent addresses never match. The caller
+    must reject ambiguous suffixes and handle mesh IDs independently.
+    This is consistency checking, not authentication.
+    """
+    if type(full) is not bool:
+        raise TypeError("full must be bool")
+    try:
+        return _status_mac_key(observed_mac, full=full) == _status_mac_key(expected_mac, full=full)
+    except ValueError:
+        return False
 
 
 class StatusStore:
     """Read-only observations, never optimistic command acknowledgements.
 
     Pass the *known* mesh-id/MAC mapping for conservative device routing.
-    Unknown devices and mismatched MAC tails are rejected. Repeated states
-    refresh the observation without emitting another change callback.
+    Unknown devices and mismatched full MACs or compact MAC tails are rejected.
+    Repeated states refresh the observation without emitting another change callback.
     clear() invalidates old observations after a disconnect/reconnect.
     """
 
@@ -187,20 +215,27 @@ class StatusStore:
         *,
         device_models: Mapping[int, str] | None = None,
         on_change: Callable[[LampStatus], None] | None = None,
+        direct_factory: bool = False,
     ) -> None:
         if on_change is not None and not callable(on_change):
             raise TypeError("on_change must be callable or None")
-        self._expected = {}
+        if type(direct_factory) is not bool:
+            raise ValueError("direct_factory must be bool")
+        if direct_factory and set(devices) != {0}:
+            raise ValueError("direct_factory requires exactly one ID0 device")
+        self._direct_factory = direct_factory
+        tails = set()
         for mesh_id, mac in devices.items():
-            if not is_valid_unicast_mesh_id(mesh_id):
+            if not _valid_device_address(mesh_id, allow_zero=direct_factory):
                 raise ValueError("invalid unicast mesh ID")
-            self._expected[mesh_id] = _mac_tail_reversed(mac)
-        if len(set(self._expected.values())) != len(self._expected):
-            raise ValueError("device MAC tails are not unique")
+            tail = status_mac_tail(mac)
+            if tail in tails:
+                raise ValueError("device MAC tails are not unique")
+            tails.add(tail)
         self._device_macs = {mesh_id: mac.upper() for mesh_id, mac in devices.items()}
         self._device_models = dict(device_models) if device_models is not None else {}
         for mesh_id, model in self._device_models.items():
-            if not is_valid_unicast_mesh_id(mesh_id) or mesh_id not in self._expected:
+            if type(mesh_id) is not int or mesh_id not in self._device_macs:
                 raise ValueError("device_models requires a registered mesh ID")
             if not isinstance(model, str) or not model:
                 raise ValueError("device model must be a nonempty APK model name")
@@ -223,10 +258,10 @@ class StatusStore:
         self._states.clear()
 
     def _matches_identity(self, frame: MeshStatusFrame) -> bool:
-        if frame.mac_embedded_full:
-            return self._device_macs.get(frame.mesh_id) == frame.mac_address
-        # The prefix shown on compact frames is reconstructed, not transmitted.
-        return self._expected.get(frame.mesh_id) == frame.mac_tail_reversed
+        return matches_device_mac(
+            frame.mac_address, self._device_macs.get(frame.mesh_id),
+            full=frame.mac_embedded_full,
+        )
 
     def _match(self, notification: ExtendedNotification) -> LampStatus | None:
         frame = parse_status_variant(notification)
@@ -251,7 +286,7 @@ class StatusStore:
         if model is not None and not _is_light_model_name(model):
             return None
         if frame.layout == "da.d":
-            if not _is_supported_da_d_lamp(frame):
+            if not _is_supported_da_d_lamp(frame, direct_factory=self._direct_factory):
                 return None
         elif frame.layout == "da.b":
             if model is None:
@@ -336,7 +371,7 @@ class MeshStatusFrame:
     @property
     def mac_tail_reversed(self) -> bytes:
         """Return the MAC tail in the byte order used for status matching."""
-        return bytes.fromhex(self.mac_address.replace(":", ""))[2:][::-1]
+        return status_mac_tail(self.mac_address)
 
 
 def parse_status_variant(

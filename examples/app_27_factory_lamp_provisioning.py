@@ -1,19 +1,22 @@
 """Provision one factory lamp into an existing mesh network.
 
 Supply the existing mesh credentials and 16-byte network key. This changes
-persistent device settings and can assign a new ID. No group configuration,
-light commands, retries or automatic restoration are performed.
+persistent device settings and can assign a new ID. No separate group-list
+write is sent; the network group fields are zero. No light commands, retries
+or automatic restoration are performed.
 
-The result reports completion and the new ID if the device supplies one.
-A missing ID does not undo a confirmed setup; establish the actual identity
-separately before later addressed commands. The old ID may no longer apply.
+The result reports an observed 0x83 and its raw address if present. It does
+not prove address validity, uniqueness or correct operation. Establish the
+actual identity separately before later addressed commands; the old ID may
+no longer apply.
 The factory login in this example assumes the current name is 'unpaired'.
 """
 
 import asyncio
 from awox import (AwoXMeshSession, AdvertisementRecord, Credentials,
                   DiscoveredDevice, ESPHomeProxy, ProvisioningSettings,
-                  factory_credentials, lookup_models_by_code, lookup_model_properties)
+                  factory_credentials, lookup_models_by_code, lookup_model_properties,
+                  is_valid_unicast_mesh_id)
 
 # Edit your local copy; never commit real credentials or device identifiers.
 PROXY_HOST = ""             # ESPHome Bluetooth proxy IP address or hostname
@@ -60,6 +63,10 @@ async def main():
         if record.mesh_address is None or record.model_lookup_code is None:
             print("Incomplete lamp identity; nothing was written.")
             return
+        current_id = record.mesh_address_unsigned
+        if current_id is None or (current_id != 0 and not is_valid_unicast_mesh_id(current_id)):
+            print("Invalid current device address; nothing was written.")
+            return
         current = factory_credentials(LAMP_MAC, record.model_lookup_code, record.firmware)
         # Log in directly to this factory lamp with its current credentials.
         async with AwoXMeshSession(
@@ -68,7 +75,7 @@ async def main():
             # APK-style wizard pause remains in the example, not in the Library.
             await asyncio.sleep(1)
             result = await setup.provision(
-                record.mesh_address & 0xFFFF, settings, groups=None, timeout=20,
+                current_id, settings, groups=None, timeout=20, disconnect_timeout=10,
                 provisioning_byte=record.provisioning_byte,
             )
         if record.provisioning_byte == 0xA0:
@@ -77,8 +84,10 @@ async def main():
         if not result.completed:
             print("No provisioning completion received; outcome unknown. Do not automatically retry.")
             return
-        print("Provisioning completion observed; new ID:",
+        print("Provisioning completion observed; reported address:",
               f"0x{result.mesh_id:04X}" if result.mesh_id is not None else "not reported")
+        if not is_valid_unicast_mesh_id(result.mesh_id):
+            print("No valid individual address reported; establish identity before addressed commands.")
 
 
 if __name__ == '__main__':

@@ -21,14 +21,22 @@ def _normalize_timer_time_byte(value: int) -> int:
     return value & 0xFC
 
 
-def _program_routine(slot: int) -> int:
-    if type(slot) is not int or slot not in (1, 2):
-        raise ValueError("program slot must be 1 or 2")
-    return SCHEDULE_SINGLE_READS["program"] + slot - 1
+def schedule_routine_ids(property_name: str, *, slot: int = 1) -> tuple[int, ...]:
+    """Return the native IDs of an individual or paired schedule, in wire order.
 
-
-def _single_routine(property_name: str, slot: int) -> int:
-    return _program_routine(slot) if property_name == "program" else SCHEDULE_SINGLE_READS[property_name]
+    The program slot selects routine 3 or 4. Other schedules have fixed
+    IDs and do not use the slot argument. No device I/O is performed.
+    """
+    if property_name == "program":
+        if type(slot) is not int or slot not in (1, 2):
+            raise ValueError("program slot must be 1 or 2")
+        return (SCHEDULE_SINGLE_READS["program"] + slot - 1,)
+    if isinstance(property_name, str):
+        if property_name in SCHEDULE_SINGLE_READS:
+            return (SCHEDULE_SINGLE_READS[property_name],)
+        if property_name in SCHEDULE_PAIRS:
+            return SCHEDULE_PAIRS[property_name]
+    raise ValueError("unknown schedule property")
 
 
 def schedule_end_weekdays_mask(
@@ -83,6 +91,17 @@ class SchedulePart:
         other routines or errors.
         """
         return self.minutes if self.valid and self.routine_id == 2 and self.time_mode == 0 else None
+
+    @property
+    def clock_time(self) -> tuple[int, int] | None:
+        """Decoded (hour, minute) in clock mode 1, or None for other modes,
+        invalid replies, out-of-range values and the never-off marker.
+        """
+        if (self.valid and self.time_mode == 1
+                and self.hour is not None and 0 <= self.hour < 24
+                and self.minute is not None and 0 <= self.minute < 60):
+            return self.hour, self.minute
+        return None
 
     @property
     def never_off(self) -> bool | None:
@@ -140,24 +159,13 @@ class ScheduleRead:
     @property
     def complete(self) -> bool:
         """Whether the expected schedule part or pair was fully received."""
-        if self.property_name in SCHEDULE_SINGLE_READS:
-            return (
-                self.start.valid
-                and self.start.mesh_id == self.mesh_id
-                and self.start.routine_id == _single_routine(self.property_name, self.slot)
-                and self.end is None
-            )
-        if self.property_name not in SCHEDULE_PAIRS:
+        if self.property_name not in SCHEDULE_SINGLE_READS and self.property_name not in SCHEDULE_PAIRS:
             return False
-        start_routine, end_routine = SCHEDULE_PAIRS[self.property_name]
-        return (
-            self.start.valid
-            and self.start.mesh_id == self.mesh_id
-            and self.start.routine_id == start_routine
-            and self.end is not None
-            and self.end.valid
-            and self.end.mesh_id == self.mesh_id
-            and self.end.routine_id == end_routine
+        routine_ids = schedule_routine_ids(self.property_name, slot=self.slot)
+        parts = (self.start,) if self.end is None else (self.start, self.end)
+        return len(parts) == len(routine_ids) and all(
+            part.valid and part.mesh_id == self.mesh_id and part.routine_id == routine_id
+            for part, routine_id in zip(parts, routine_ids)
         )
 
     @property
@@ -349,6 +357,15 @@ class ScheduleWritePart:
     def enabled(self) -> bool:
         return bool(self.settings[0] & 0x80)
 
+    @property
+    def configuration_bytes(self) -> bytes:
+        """Original settings without the final transfer-counter byte.
+
+        Includes the timer duration/remainder and all unknown setting bits.
+        This is not a normalized comparison or write-readback tolerance.
+        """
+        return self.settings[:-1]
+
     def matches(self, readback: SchedulePart | ScheduleRead | None) -> bool:
         """Compare this part with an immediate configuration readback, without I/O.
 
@@ -372,13 +389,12 @@ class ScheduleWritePart:
                             else readback.end)
             if not isinstance(readback, SchedulePart) or not readback.valid:
                 return False
-            actual = ScheduleWritePart.from_read(readback).settings
+            actual = ScheduleWritePart.from_read(readback).configuration_bytes
         except (ValueError, TypeError):
             return False
-        expected = self.settings
+        expected = self.configuration_bytes
         # All configuration bytes other than the two time bytes must match.
-        # The final byte contains transfer counters, not stored settings.
-        if actual[0] != expected[0] or actual[3:9] != expected[3:9]:
+        if actual[0] != expected[0] or actual[3:] != expected[3:]:
             return False
         if self.routine_id == 2:
             # Compare against the same relative-time encoding as schedule_set.
@@ -523,7 +539,7 @@ class ScheduleWriteResult:
     def complete(self) -> bool:
         """Whether the requested write or pair has a complete response result."""
         if self.property_name in ("timer", "program"):
-            expected_routine = _single_routine(self.property_name, self.slot)
+            expected_routine, = schedule_routine_ids(self.property_name, slot=self.slot)
             return bool(
                 not self.end_sent
                 and self.end_response is None
@@ -534,7 +550,7 @@ class ScheduleWriteResult:
             )
         if self.property_name not in SCHEDULE_PAIRS:
             return False
-        start_routine, end_routine = SCHEDULE_PAIRS[self.property_name]
+        start_routine, end_routine = schedule_routine_ids(self.property_name, slot=self.slot)
         return bool(
             self.end_sent
             and self.start_response is not None

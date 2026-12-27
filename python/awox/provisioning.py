@@ -132,7 +132,7 @@ class ProvisioningSettings:
 
 @dataclass(frozen=True)
 class ProvisioningResult:
-    """Observed 0x83 and optional 0x0B, not proof of working radio/button paths."""
+    """Observed 0x83 and its raw device address, not proof of address validity or uniqueness."""
 
     completed: bool
     mesh_id: int | None

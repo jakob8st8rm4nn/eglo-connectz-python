@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .frames import ExtendedCommand, ExtendedNotification, query_frame
+from .timezone_rule import is_valid_timezone_rule
 
 
 @dataclass(frozen=True)
@@ -96,20 +97,9 @@ def build_time_with_timezone(
     seconds = _device_seconds(unix_milliseconds)
     if not isinstance(posix_rule, str):
         raise TypeError("posix_rule must be a string")
-    if not str.isascii(posix_rule):
-        raise ValueError("posix_rule must contain ASCII only")
-    if not 1 <= len(posix_rule) <= 30:
-        raise ValueError(
-            "posix_rule must contain 1..30 printable non-space ASCII bytes"
-        )
-    try:
-        rule = posix_rule.encode("ascii")
-    except UnicodeEncodeError as exc:
-        raise ValueError("posix_rule must contain ASCII only") from exc
-    if not 1 <= len(rule) <= 30 or any(byte < 0x21 or byte > 0x7E for byte in rule):
-        raise ValueError(
-            "posix_rule must contain 1..30 printable non-space ASCII bytes"
-        )
+    if not is_valid_timezone_rule(posix_rule):
+        raise ValueError("posix_rule must contain 1..30 printable non-space ASCII bytes")
+    rule = posix_rule.encode("ascii")
     return ExtendedCommand(
         query_frame(b"\x29" + seconds.to_bytes(4, "little") + rule.ljust(32, b"\x00"))
     )

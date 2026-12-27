@@ -455,7 +455,9 @@ class SessionOperations(unittest.IsolatedAsyncioTestCase):
                 payload = bytes.fromhex("3412 01 0000 9620 33221138 01")
                 payload += bytes((mode, 128, percent, 80, 190, 0x60)) + tail
                 self.transport.reply = (0x82, payload)
-                result = (await self.session.read_status(ID, timeout=.1)).response
+                outcome = await self.session.read_status(ID, timeout=.1)
+                self.assertEqual(outcome.response_time, 0.0)
+                result = outcome.response
                 self.assertIsNotNone(result)
                 self.assertEqual(result.white_temperature_mired, mired)
                 self.assertEqual(result.temperature_percent_raw, None if hue else percent)

@@ -54,7 +54,7 @@ for commands that provide them, use the methods described in the Python API.
 - [Examples](examples/README.md) — 29 standalone scripts by task
 - [Python API](docs/PYTHON_API.md) — sessions, commands, replies and timeouts
 - [Command reference](docs/COMMAND_REFERENCE.md) — arguments and results
-- [Documentation index](docs/README.md) — provisioning, device models, architecture and testing
+- [Documentation index](docs/README.md) — protocol format, lighting, PIR, routines, groups, provisioning and architecture
 
 The library sends commands and exposes replies. Applications decide when to
 send another command, how to verify an outcome and whether to retry.

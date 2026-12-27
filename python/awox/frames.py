@@ -204,6 +204,26 @@ class ExtendedCommand:
         if self.plaintext[1] != crc8(self.plaintext[2:]):
             raise ValueError("extended frame CRC mismatch")
 
+    @property
+    def _mesh_destination(self) -> int | None:
+        """Extract the destination of a known addressed command, not opaque data.
+
+        Control addresses are big-endian; ordinary addressed query payloads
+        begin with the opcode and a little-endian address. Quiet mode has an
+        action byte before the address. Session-wide and unknown queries have
+        no inferred destination.
+        """
+        data = self.plaintext
+        if data[0] in (0, 1) and len(data) >= 5:
+            return int.from_bytes(data[3:5], "big")
+        if data[0] == 2 and len(data) >= 6:
+            if data[3] in (0x01, 0x08, 0x0A, 0x0C, 0x12, 0x13,
+                           0x33, 0x35, 0x3B, 0x3C, 0x42, 0x43):
+                return int.from_bytes(data[4:6], "little")
+            if data[3] == 0x40 and len(data) >= 7:
+                return int.from_bytes(data[5:7], "little")
+        return None
+
     def encrypt(self, session_key: bytes) -> bytes:
         """Encrypt the prepared command using the supplied session key."""
         return encrypt_frame(session_key, self.plaintext)

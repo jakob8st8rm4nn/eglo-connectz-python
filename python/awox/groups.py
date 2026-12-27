@@ -45,16 +45,22 @@ class MeshGroupMembership:
     """One decoded 0x08 reply; not proof that the list matches a prior write.
 
     Device address is from reply bytes 1..2 (not cryptographic provenance).
-    The unmodified decrypted response is preserved for further analysis.
+    The status byte and unmodified decrypted response are preserved for further analysis.
     """
 
     mesh_id: int
+    status_code: int
     group_addresses: tuple[int, ...]
     raw_response: bytes
 
+    @property
+    def success(self) -> bool:
+        """True only for a zero device status; not a guarantee of membership accuracy."""
+        return self.status_code == 0
+
 
 def parse_mesh_groups_get(decrypted_response: bytes) -> MeshGroupMembership:
-    """APK DeviceSettingsActivity.onRead: count at byte 4, IDs LE16 at 5+.
+    """Decode status at byte 3, count at byte 4, IDs LE16 at 5+.
 
     Do not confuse this 0x08 *response* layout with the 0x0C *request*
     layout, where group IDs are BE16. Ignore trailing uninterpreted bytes.
@@ -72,7 +78,10 @@ def parse_mesh_groups_get(decrypted_response: bytes) -> MeshGroupMembership:
         int.from_bytes(response[i : i + 2], "little") for i in range(5, end, 2)
     )
     return MeshGroupMembership(
-        int.from_bytes(response[1:3], "little"), groups, response
+        mesh_id=int.from_bytes(response[1:3], "little"),
+        status_code=response[3],
+        group_addresses=groups,
+        raw_response=response,
     )
 
 
