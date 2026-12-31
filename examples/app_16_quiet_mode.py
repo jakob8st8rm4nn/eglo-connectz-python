@@ -4,7 +4,7 @@ Choose QUIET_TARGET before running. Action 1 is for a regular group and
 action 2 is for the app's HOME context. When enabling, QUIET_PARAMETER sets
 the duration in seconds.
 
-This example sends a single command. AwoX HomeControl renews Quiet Mode
+This example sends a single command. AwoX Home Control renews Quiet Mode
 every 10 seconds while the group controls are open. At expiry or explicit
 disable, the gateway can emit a normal lamp status notification. The session
 does not correlate 0x40 notifications with individual writes.

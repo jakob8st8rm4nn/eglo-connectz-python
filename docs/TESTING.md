@@ -31,6 +31,18 @@ commands, invalidated reply reservations and unaffected devices, direct address-
 group acknowledgement, provisioning completion addresses, and validation of
 lamp group writes without restricting the raw protocol codec.
 
+PIR coverage includes lossless nine-byte settings edits and immutable scene
+views, separate APK and raw field decoding, exhaustive encoded field ranges,
+exact readback comparison including all 72 configuration bits, opaque scenes,
+APK-decoder information loss and missing or edited readback rejection,
+exact candidate 0x10/0x0F frames, complete raw configuration construction,
+and one explicit request per session call (including write/readback examples,
+GATT write confirmation versus a device reply, and timeout without retry).
+The firmware-derived EPIR-Zm advertisement template is tested with synthetic
+raw bytes at the candidate offset and nonmatching model/version/length
+fixtures. These tests are not captured battery readings or proof of actual
+radio replies, configuration persistence or sensor behavior.
+
 Offline example execution is not a hardware confirmation. No automated tests
 operate real cloud endpoints or Bluetooth devices. Hardware investigations and
 private logs are not included in the published package.

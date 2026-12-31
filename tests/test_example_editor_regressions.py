@@ -44,6 +44,8 @@ class EditorExampleRegressions(unittest.TestCase):
         self.assertIn("nothing was written.", source)
         self.assertLess(source.index("if not settings.success:"),
                         source.index("await mesh.set_pir_settings("))
+        self.assertIn("APPLY_CHANGES = False", source)
+        self.assertLess(source.index("if APPLY_CHANGES:"), source.index("await mesh.set_pir_settings("))
         self.assertTrue(tree)
 
     def test_advertisement_cache_does_not_add_optional_get_results(self):

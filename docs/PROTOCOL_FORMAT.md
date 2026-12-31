@@ -95,7 +95,9 @@ Many query-family operations use `opcode address_LE16 suffix`, including
 status requests, mesh-group access, and power-cut configuration. Use
 `addressed_query()` to build this common layout. Other commands have
 different payloads: Quiet Mode inserts an action byte before the
-address; the PIR settings write and device clock writes have no address.
+address; the PIR settings write (0x11), experimental local PIR target-group
+read/write (0x10/0x0F), and device clock writes have no address. Both addressed
+PIR reads (0x12/0x13) have source-less replies; see [PIR](PIR_BEHAVIOR.md).
 Provisioning also has its own direct-peer commands. There is no universal
 address field in every flag-2 packet.
 

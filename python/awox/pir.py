@@ -1,4 +1,4 @@
-"""APK PIR configuration and packed scenes; no inferred firmware units."""
+"""APK PIR settings, packed scenes and separate firmware-derived codecs."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from ._numeric import _f32, percentage_to_value, value_to_percentage
 WHITE_MAX = 127
 PRESET_TO_WIRE = {1: 1, 4: 2, 2: 3, 6: 4, 3: 5, 5: 6}
 WIRE_TO_PRESET = {value: key for key, value in PRESET_TO_WIRE.items()}
-from ._numeric import _integer, _byte
+from ._numeric import _integer, _byte, _flag, _UNSET, Unset
 from .frames import ExtendedCommand, query_frame, addressed_query
 
 
@@ -114,6 +114,60 @@ def decode_scene(mode: int, data: bytes, *, masked_white: bool = True) -> SceneC
 
 
 @dataclass(frozen=True)
+class PirSceneFields:
+    """Three original scene bytes and their explicitly packed wire fields.
+
+    White/RGB brightness uses the low seven bits and white temperature the
+    full byte, as in the examined EPIR-Zm firmware. The original bytes,
+    including reserved bits, are retained. The generic APK scene-2 layout
+    is decoded without asserting that EPIR-Zm executes it. Unknown or
+    inapplicable fields are None; no physical action or capability is inferred.
+    Unlike SceneConfig, this view does not round through APK slider values.
+    """
+
+    mode: int
+    fields: bytes
+
+    def __post_init__(self):
+        _integer(self.mode, 0, 3, "scene mode")
+        if not isinstance(self.fields, (bytes, bytearray)) or len(self.fields) != 3:
+            raise ValueError("PIR scene fields must be exactly three bytes")
+        object.__setattr__(self, "fields", bytes(self.fields))
+
+    @property
+    def brightness_raw(self) -> int | None:
+        if self.mode in (0, 1):
+            return self.fields[0] & 0x7F
+        if self.mode == 2:
+            return self.fields[0]
+        return None
+
+    @property
+    def temperature_raw(self) -> int | None:
+        return self.fields[1] if self.mode == 0 else None
+
+    @property
+    def hue_raw(self) -> int | None:
+        return ((self.fields[1] >> 7) | (self.fields[2] << 1)) if self.mode == 1 else None
+
+    @property
+    def saturation_raw(self) -> int | None:
+        return (self.fields[1] & 0x7F) if self.mode == 1 else None
+
+    @property
+    def sequence_preset_raw(self) -> int | None:
+        return (self.fields[1] & 0x0F) if self.mode == 2 else None
+
+    @property
+    def sequence_fade_steps_raw(self) -> int | None:
+        return ((self.fields[1] >> 4) | ((self.fields[2] & 1) << 4)) if self.mode == 2 else None
+
+    @property
+    def sequence_color_duration_raw(self) -> int | None:
+        return (self.fields[2] >> 1) if self.mode == 2 else None
+
+
+@dataclass(frozen=True)
 class PirSettings:
     """PIR configuration fields and original uninterpreted high flag bits.
 
@@ -130,6 +184,20 @@ class PirSettings:
     luminosity_threshold: int
     reserved_flags_raw: int = 0  # C8 high bits 5..7, unclassified in APK
     raw_settings: bytes | None = field(default=None, init=False, repr=False, compare=False)
+
+    @property
+    def nightlight_wire(self) -> PirSceneFields | None:
+        """Original packed nightlight scene, only on decoded readbacks."""
+        if self.raw_settings is None:
+            return None
+        return PirSceneFields(self.raw_settings[0] & 3, self.raw_settings[2:5])
+
+    @property
+    def motion_wire(self) -> PirSceneFields | None:
+        """Original packed motion scene, only on decoded readbacks."""
+        if self.raw_settings is None:
+            return None
+        return PirSceneFields((self.raw_settings[0] >> 2) & 3, self.raw_settings[5:8])
 
     def encode(self) -> bytes:
         """Encode as the APK does; not a lossless backup/restore operation."""
@@ -203,22 +271,296 @@ class PirSettings:
         return settings
 
 
+
+def pir_scene_with_changes(
+    mode: int, scene_fields: bytes, *,
+    brightness_raw: int | Unset = _UNSET,
+    temperature_raw: int | Unset = _UNSET,
+    hue_raw: int | Unset = _UNSET,
+    saturation_raw: int | Unset = _UNSET,
+    sequence_preset_raw: int | Unset = _UNSET,
+    sequence_fade_steps_raw: int | Unset = _UNSET,
+    sequence_color_duration_raw: int | Unset = _UNSET,
+) -> bytes:
+    """Edit explicit fields in an existing three-byte wire scene.
+
+    No rounding through the decoded APK slider values and no device I/O.
+    White/RGB brightness uses the low seven bits per EPIR-Zm firmware;
+    white temperature is the full byte (read by the firmware without a mask).
+    RGB hue occupies nine bits, saturation seven. Sequence field widths come
+    from the generic APK codec, not proof of execution on EPIR-Zm.
+    Unknown modes can be retained unchanged or supplied as opaque bytes.
+    """
+    raw = bytearray(PirSceneFields(mode, scene_fields).fields)
+    if brightness_raw is not _UNSET:
+        if mode in (0, 1):
+            raw[0] = (raw[0] & 0x80) | _integer(brightness_raw, 0, 127, "brightness_raw")
+        elif mode == 2:
+            raw[0] = _byte(brightness_raw, "brightness_raw")
+        else:
+            raise ValueError("unknown PIR brightness field layout")
+    if temperature_raw is not _UNSET:
+        if mode != 0:
+            raise ValueError("temperature is a white scene field")
+        raw[1] = _byte(temperature_raw, "temperature_raw")
+    if hue_raw is not _UNSET:
+        if mode != 1:
+            raise ValueError("hue is an RGB scene field")
+        hue = _integer(hue_raw, 0, 511, "hue_raw")
+        raw[1] = (raw[1] & 0x7F) | ((hue & 1) << 7)
+        raw[2] = hue >> 1
+    if saturation_raw is not _UNSET:
+        if mode != 1:
+            raise ValueError("saturation is an RGB scene field")
+        raw[1] = (raw[1] & 0x80) | _integer(saturation_raw, 0, 127, "saturation_raw")
+    if any(v is not _UNSET for v in (
+        sequence_preset_raw, sequence_fade_steps_raw, sequence_color_duration_raw,
+    )):
+        if mode != 2:
+            raise ValueError("sequence fields require sequence mode")
+        if sequence_preset_raw is not _UNSET:
+            raw[1] = (raw[1] & 0xF0) | _integer(sequence_preset_raw, 0, 15, "sequence_preset_raw")
+        if sequence_fade_steps_raw is not _UNSET:
+            fade = _integer(sequence_fade_steps_raw, 0, 31, "sequence_fade_steps_raw")
+            raw[1] = (raw[1] & 0x0F) | ((fade & 15) << 4)
+            raw[2] = (raw[2] & 0xFE) | (fade >> 4)
+        if sequence_color_duration_raw is not _UNSET:
+            raw[2] = (raw[2] & 1) | (_integer(
+                sequence_color_duration_raw, 0, 127, "sequence_color_duration_raw"
+            ) << 1)
+    return bytes(raw)
+
+
+@dataclass(frozen=True)
+class PirWritePart:
+    """Byte-exact nine-byte PIR settings for opcode 0x11.
+
+    Like ScheduleWritePart and PresenceWritePart, a pure wire value.
+    Supports a pure byte-exact readback comparison; no baseline check,
+    command sequencing or I/O.
+    All omitted fields (including unclassified bits/modes) remain unchanged.
+    """
+
+    settings: bytes
+
+    def __post_init__(self):
+        if not isinstance(self.settings, (bytes, bytearray)) or len(self.settings) != 9:
+            raise ValueError("PIR settings must be exactly nine bytes")
+        object.__setattr__(self, "settings", bytes(self.settings))
+
+    @classmethod
+    def from_read(cls, reading: PirSettings) -> PirWritePart:
+        """Copy the original bytes without re-encoding decoded scenes."""
+        if not isinstance(reading, PirSettings) or reading.raw_settings is None:
+            raise ValueError("original PIR settings readback required")
+        return cls(reading.raw_settings)
+
+    def matches(self, readback: PirSettings | None) -> bool:
+        """Compare all nine pending write bytes with the original read bytes.
+
+        No normalization, masks, timing tolerance or I/O. Missing or edited
+        readbacks without original bytes do not match. The caller must
+        ensure a successful read from the intended device; equality alone
+        does not prove that a write caused the state or persisted in flash.
+        """
+        return (
+            isinstance(readback, PirSettings)
+            and readback.raw_settings is not None
+            and self.settings == readback.raw_settings
+        )
+
+    @property
+    def nightlight_fields(self) -> bytes:
+        return self.settings[2:5]
+
+    @property
+    def motion_fields(self) -> bytes:
+        return self.settings[5:8]
+
+    @property
+    def nightlight_wire(self) -> PirSceneFields:
+        """Packed scene with explicit raw field decoding."""
+        return PirSceneFields(self.settings[0] & 3, self.nightlight_fields)
+
+    @property
+    def motion_wire(self) -> PirSceneFields:
+        """Packed scene with explicit raw field decoding."""
+        return PirSceneFields((self.settings[0] >> 2) & 3, self.motion_fields)
+
+    def with_changes(
+        self, *,
+        sensitivity: int | Unset = _UNSET,
+        timeout: int | Unset = _UNSET,
+        motion_enabled: bool | Unset = _UNSET,
+        nightlight_enabled: bool | Unset = _UNSET,
+        luminosity_threshold: int | Unset = _UNSET,
+        nightlight: SceneConfig | Unset = _UNSET,
+        motion: SceneConfig | Unset = _UNSET,
+        nightlight_mode: int | Unset = _UNSET,
+        motion_mode: int | Unset = _UNSET,
+        nightlight_fields: bytes | Unset = _UNSET,
+        motion_fields: bytes | Unset = _UNSET,
+    ) -> PirWritePart:
+        """Encode only explicitly supplied fields; timeout is the raw byte.
+
+        A SceneConfig replaces that entire scene using the original APK
+        encoder. For lossless field edits pass raw scene fields (optionally
+        edited by pir_scene_with_changes). Raw mode requires matching raw
+        fields; a caller changing a scene mode supplies its new layout.
+        Mode code 3 and arbitrary raw scene bytes are representable, not
+        an assertion that the firmware executes them.
+        """
+        raw = bytearray(self.settings)
+        if sensitivity is not _UNSET:
+            raw[0] = (raw[0] & 0x0F) | (_integer(sensitivity, 0, 15, "sensitivity") << 4)
+        if timeout is not _UNSET:
+            raw[1] = _byte(timeout, "timeout")
+        if motion_enabled is not _UNSET:
+            raw[8] = (raw[8] & ~1) | _flag(motion_enabled, "motion_enabled")
+        if nightlight_enabled is not _UNSET:
+            raw[8] = (raw[8] & ~2) | (_flag(nightlight_enabled, "nightlight_enabled") << 1)
+        if luminosity_threshold is not _UNSET:
+            raw[8] = (raw[8] & ~0x1C) | (_integer(luminosity_threshold, 0, 7, "luminosity_threshold") << 2)
+        for scene, mode, fields, shift, start in (
+            (nightlight, nightlight_mode, nightlight_fields, 0, 2),
+            (motion, motion_mode, motion_fields, 2, 5),
+        ):
+            if scene is not _UNSET:
+                if mode is not _UNSET or fields is not _UNSET:
+                    raise ValueError("supply either a scene configuration or raw scene fields")
+                if not isinstance(scene, SceneConfig):
+                    raise TypeError("scene must be SceneConfig")
+                fields = encode_scene(scene)
+                mode = scene.mode
+            if mode is not _UNSET:
+                if fields is _UNSET:
+                    raise ValueError("raw mode requires three raw scene bytes")
+                raw[0] = (raw[0] & ~(3 << shift)) | (_integer(mode, 0, 3, "scene mode") << shift)
+            if fields is not _UNSET:
+                if not isinstance(fields, (bytes, bytearray)) or len(fields) != 3:
+                    raise ValueError("PIR scene fields must be exactly three bytes")
+                raw[start:start + 3] = fields
+        return PirWritePart(bytes(raw))
+
+
+# APK 1.14.12 and EPIR-Zm HW 4.64 / FW 3.0.2_1610 static findings.
+# These conversions do not select or verify the connected device's firmware.
+PIR_TIMEOUT_STEP_SECONDS = 10
+PIR_TIMEOUT_MAX_SECONDS = 255 * PIR_TIMEOUT_STEP_SECONDS
+_EPIR_ZM_ILLUMINANCE_ZCL = (3011, 10001, 13980, 16022, 18752, 30001)
+
+
+def pir_timeout_seconds(raw: int) -> int | None:
+    """Nominal duration of the local timer; raw zero has unresolved semantics."""
+    _byte(raw, "PIR timeout")
+    return raw * PIR_TIMEOUT_STEP_SECONDS if raw else None
+
+
+def pir_timeout_raw(seconds: int) -> int:
+    """Encode regular seconds exactly; use the raw codec for special values."""
+    _integer(seconds, PIR_TIMEOUT_STEP_SECONDS, PIR_TIMEOUT_MAX_SECONDS, "PIR duration seconds")
+    if seconds % PIR_TIMEOUT_STEP_SECONDS:
+        raise ValueError("PIR duration must be in 10-second steps")
+    return seconds // PIR_TIMEOUT_STEP_SECONDS
+
+
+def epir_zm_temperature_mired(raw: int) -> int:
+    """Reconstructed nominal emitted ZCL mired value for raw 0..127."""
+    _integer(raw, 0, WHITE_MAX, "PIR white temperature raw")
+    # 607 - trunc((raw - 127) * (-301/127) + 153 + .5)
+    return 607 - ((2 * 454 * 127 - 2 * 301 * raw + 127) // (2 * 127))
+
+
+def epir_zm_temperature_raw(mired: int) -> int:
+    """Nearest regular firmware temperature code (0..127), no clamping."""
+    _integer(mired, 153, 454, "PIR white temperature mired")
+    return min(range(WHITE_MAX + 1),
+               key=lambda raw: (abs(epir_zm_temperature_mired(raw) - mired), raw))
+
+
+def epir_zm_brightness_percent(mode: int, raw: int) -> float | None:
+    """Nominal firmware level of a regular white/RGB brightness byte.
+
+    The firmware masks its high bit. Return None outside regular
+    APK-encoded ranges; the original byte remains available separately.
+    This is not a measured lamp state.
+    """
+    _integer(mode, 0, 3, "scene mode")
+    value = _byte(raw, "brightness_raw") & 127
+    if mode == 0 and 1 <= value <= WHITE_MAX:
+        return value * 100 / WHITE_MAX
+    if mode == 1 and 10 <= value <= 100:
+        return float(value)
+    return None
+
+
+def epir_zm_brightness_raw(mode: int, percent: int) -> int:
+    """Encode nominal EPIR-Zm regular level; not the APK slider coordinate.
+
+    The raw scene codec also represents codes outside these regular scales.
+    """
+    _integer(mode, 0, 1, "white/RGB mode")
+    _integer(percent, 1 if mode == 0 else 10, 100, "brightness percent")
+    return max(1, (percent * WHITE_MAX + 50) // 100) if mode == 0 else percent
+
+
+def epir_zm_illuminance_zcl(raw: int) -> int:
+    """Exact static firmware ZCL illuminance table, 0xFFFF for other codes.
+
+    Exposes the encoded MeasuredValue, not lux, calibration or sensor
+    accuracy. Units/display and treatment of special values are caller-owned.
+    """
+    _byte(raw, "PIR luminosity")
+    return _EPIR_ZM_ILLUMINANCE_ZCL[raw - 1] if 1 <= raw <= 6 else 0xFFFF
+
+
 def pir_settings_get(destination: int) -> ExtendedCommand:
     """APK i9.l: 12 + destination LE16; no settings are changed."""
     return addressed_query(destination, 0x12)
 
 
-def pir_settings_set(settings: PirSettings) -> ExtendedCommand:
+def pir_settings_set(settings: PirSettings | PirWritePart) -> ExtendedCommand:
     """APK i9.m: one unaddressed 11 + nine PIR configuration bytes.
 
     There is no target address in this command. Never imply a specific
     receiver or automatic success acknowledgement from the wire layout.
     """
-    if not isinstance(settings, PirSettings):
-        raise TypeError("settings must be PirSettings")
-    return ExtendedCommand(query_frame(b"\x11" + settings.encode()))
+    if isinstance(settings, PirWritePart):
+        data = settings.settings
+    elif isinstance(settings, PirSettings):
+        data = settings.encode()
+    else:
+        raise TypeError("settings must be PirSettings or PirWritePart")
+    return ExtendedCommand(query_frame(b"\x11" + data))
 
 
 def pir_luminosity_get(destination: int) -> ExtendedCommand:
     """APK i9.k: 13 + destination LE16; reply is a raw byte, not lux."""
     return addressed_query(destination, 0x13)
+
+
+def pir_target_group_get() -> ExtendedCommand:
+    """Firmware-derived local 0x10 query candidate; not hardware validated."""
+    return ExtendedCommand(query_frame(b"\x10"))
+
+
+def pir_target_group_set(group_address: int) -> ExtendedCommand:
+    """Firmware-derived local 0x0F + group LE16 candidate.
+
+    No destination field. The protocol accepts a uint16 field; this encoder
+    does not allocate addresses or assign special/broadcast semantics.
+    """
+    _integer(group_address, 0, 65535, "group address")
+    return ExtendedCommand(query_frame(b"\x0f" + group_address.to_bytes(2, "little")))
+
+
+def parse_pir_target_group(decrypted_response: bytes) -> int:
+    """Candidate 0x10 response: opcode followed by group LE16.
+
+    Preserve any raw 16-bit group value. No sender ID or transaction token.
+    """
+    if not isinstance(decrypted_response, (bytes, bytearray)):
+        raise TypeError("PIR group response must be bytes")
+    if len(decrypted_response) < 3 or decrypted_response[0] != 0x10:
+        raise ValueError("expected 0x10 group response with two group bytes")
+    return int.from_bytes(decrypted_response[1:3], "little")

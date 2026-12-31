@@ -77,6 +77,66 @@ class ExampleTransport(FakeTransport):
 
 
 class ExampleRuns(unittest.IsolatedAsyncioTestCase):
+    async def test_pir_example_optional_readback_and_group_read(self):
+        file = Path(__file__).parents[1] / "examples" / "app_19_pir_sensor.py"
+        spec = importlib.util.spec_from_file_location("example_19", file)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        credentials = Credentials("test-mesh", "test-password")
+        original = bytes.fromhex("50 02 BF F5 55 7F 75 CC ED")
+
+        class PirPeer(ExampleTransport):
+            stored = original
+
+            async def write(self, characteristic, data, response):
+                if characteristic != COMMAND_UUID:
+                    return await super().write(characteristic, data, response)
+                self.writes.append((characteristic, bytes(data), response))
+                raw = open_frame(self.key, data).data
+                if raw[0] == 0x12:
+                    self.emit(0x12, self.stored)
+                elif raw[0] == 0x13:
+                    self.emit(0x13, b"\x04")
+                elif raw[0] == 0x10:
+                    self.emit(0x10, b"\xab\x80")
+                elif raw[0] == 0x11:
+                    self.stored = raw[1:10]
+
+        peer = PirPeer(credentials)
+        addresses = []
+
+        class Proxy:
+            def __init__(self, *_args):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                pass
+
+            async def create_transport(self, address):
+                addresses.append(address)
+                return peer
+
+        with (
+            patch.multiple(module, PROXY_HOST="offline", MESH_NAME=credentials.name,
+                           MESH_PASSWORD=credentials.password, PIR_MAC=MAC, MESH_ID=ID,
+                           APPLY_CHANGES=True, READ_TARGET_GROUP=True, ESPHomeProxy=Proxy),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            await module.main()
+
+        commands = [open_frame(peer.key, data).data for c, data, _ in peer.writes
+                    if c == COMMAND_UUID]
+        expected = original[:1] + b"\x0c" + original[2:]
+        self.assertEqual(addresses, [MAC])
+        self.assertEqual([raw[0] for raw in commands], [0x12, 0x13, 0x10, 0x11, 0x12])
+        self.assertEqual(commands[3][1:10], expected)
+        self.assertEqual(peer.stored, expected)
+        self.assertIn("Firmware candidate target group (raw): 32939", output.getvalue())
+        self.assertIn("All nine configuration bytes match", output.getvalue())
+
     async def test_example_20_rejects_invalid_wire_format_before_opening_proxy(self):
         file = Path(__file__).parents[1] / "examples" / "app_20_sync_time_with_timezone.py"
         spec = importlib.util.spec_from_file_location("example_20", file)
@@ -179,7 +239,7 @@ class ExampleRuns(unittest.IsolatedAsyncioTestCase):
                 number = int(file.name[4:6])
                 for name, value in {
                     'PROXY_HOST':'offline-proxy','PROXY_KEY':'','MESH_NAME':'test-mesh',
-                    'MESH_PASSWORD':'test-password','LAMP_MAC':MAC,'REMOTE_MAC':MAC,
+                    'MESH_PASSWORD':'test-password','LAMP_MAC':MAC,'REMOTE_MAC':MAC,'PIR_MAC':MAC,
                     'DEVICE_MAC':MAC,'GATEWAY_MAC':MAC,'MESH_ID':ID,'QUIET_TARGET':ID,
                     'SECOND_LAMP_MAC':'A4:C1:38:44:55:66','SECOND_MESH_ID':0x2345,
                     'NETWORK_KEY_HEX':bytes(range(16)).hex(),'EMAIL':'offline@example.invalid',
@@ -194,7 +254,7 @@ class ExampleRuns(unittest.IsolatedAsyncioTestCase):
                         module.main()
                     continue
                 current_creds = Credentials('test-mesh', 'test-password')
-                model = registered_model_code('ERCU-3groups-Zm' if number == 26 else 'EGLO-ZM-RGB-TW')
+                model = registered_model_code('ERCU-3groups-Zm' if number == 26 else 'EPIR-Zm' if number == 19 else 'EGLO-ZM-RGB-TW')
                 record = SimpleNamespace(firmware='1.0.0', mesh_address=ID, mesh_address_unsigned=ID,
                     model_lookup_code=model, local_name='factory-name', provisioning_byte=0,
                     model_code=model, raw=b'', light_state=None, hardware_version=None,
@@ -227,6 +287,10 @@ class ExampleRuns(unittest.IsolatedAsyncioTestCase):
                 if number in (26, 27):
                     queries = [open_frame(transport.key,d).data for c,d,_ in transport.writes if c == COMMAND_UUID]
                     self.assertEqual([q[0] for q in queries], [0x0C,0x03,0x04] if number==26 else [0x03,0x04])
+                if number == 19:
+                    queries = [open_frame(transport.key, d).data[0]
+                               for c, d, _ in transport.writes if c == COMMAND_UUID]
+                    self.assertEqual(queries, [0x12, 0x13])
                 if number == 29:
                     queries = [open_frame(transport.key, d).data[0]
                                for c, d, _ in transport.writes if c == COMMAND_UUID]

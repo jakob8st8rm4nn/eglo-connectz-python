@@ -1,5 +1,25 @@
 # Changelog
 
+## [1.8.0] - 2026-12-31
+
+**PIR settings and scenes**
+
+- Add `PirWritePart` for byte-exact editing of the nine-byte PIR configuration. Start from a readback or supply a complete configuration. Partial edits preserve omitted fields, reserved bits and unknown scene modes. The existing `PirSettings` and `SceneConfig` APK codecs remain available.
+- Expose the original nightlight and motion scene fields through immutable `PirSceneFields` views. Use `pir_scene_with_changes()` to edit packed fields without converting them through APK slider values.
+- Add `PirWritePart.matches()` to compare all nine intended bytes with the original bytes of an explicit readback. A match establishes byte equality at the time of the read. It does not prove that the write caused the change or that the settings persisted.
+
+**EPIR-Zm firmware findings**
+
+- Add conversions for nominal motion timeout, white temperature, brightness and encoded ZCL illuminance. The luminosity query returns the last stored raw level. The ZCL lookup does not measure lux.
+- Add experimental `read_pir_target_group()` (`0x10`) and `set_pir_target_group()` (`0x0F`) for the sensor's single destination. These commands are separate from lamp group membership and provisioning. The write has no tracked device acknowledgement.
+- Expose `AdvertisementRecord.epir_zm_battery_candidate_raw` for the matching 29-byte EPIR-Zm layout with advertised firmware 3.0.2 and hardware 4.64. This experimental byte has no validated battery percentage mapping.
+- Document direct sensor access in smartphone mode, replies without a source address and the limits of lamp gateways. PIR behavior still needs verification on physical hardware.
+
+**Examples and tests**
+
+- Update Example 19 to read by default and demonstrate an optional write followed by an explicit readback. Applications control verification and retries.
+- Extend offline tests for packed fields, full configurations, exact comparisons, individual commands and the experimental advertisement field.
+
 ## [1.7.0] - 2026-12-27
 
 **Provisioning and authentication**
@@ -37,7 +57,7 @@
 
 ## [1.6.0] - 2026-12-16
 
-- Expose the original AwoX HomeControl friendly names for all 48 registered models through `AwoXModel.friendly_name`.
+- Expose the original AwoX Home Control friendly names for all 48 registered models through `AwoXModel.friendly_name`.
 
 ## [1.5.0] - 2026-12-14
 
@@ -124,7 +144,7 @@
 
 ## [0.1.0] - 2026-11-25
 
-- AwoX HomeControl Bluetooth frame encoders, decoders and mesh login support.
+- AwoX Home Control Bluetooth frame encoders, decoders and mesh login support.
 - ESPHome Bluetooth proxy discovery, transport and advertisement monitoring.
 - Power, color, brightness, transitions, effects, scenes, groups and Dual-Zone.
 - Status, power-cut, PIR, Quiet Mode, schedules and presence operations.

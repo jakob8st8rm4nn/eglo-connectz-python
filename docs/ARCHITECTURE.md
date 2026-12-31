@@ -95,6 +95,17 @@ same destination and a provisioning lock guards direct-device setup. The
 session coordinates these feature operations without duplicating their
 codecs. See [routine access](ROUTINE_BEHAVIOR.md#paired-configuration-access)
 and [provisioning](PROVISIONING.md#provisioning-a-device) for the sequences.
+PIR settings, luminosity and experimental target-group operations each issue
+one explicit request. The PIR raw scene views and advertisement candidate
+are pure decoding of existing bytes. `PirWritePart.matches()` is a pure
+comparison of the nine pending write bytes against the original read bytes.
+Selection of a direct PIR connection, group allocation, configuration reads
+before/after writes and invocation of comparison or validation workflows stay
+with the application. No automatic smartphone-mode connection, write/readback
+transaction, cross-session ownership policy or polling loop is introduced.
+The lack of source and transaction IDs on PIR replies limits correlation;
+serializing requests does not establish freshness after an earlier timeout.
+See [PIR requests and replies](PIR_BEHAVIOR.md#requests-and-replies).
 
 ## Lifecycle
 

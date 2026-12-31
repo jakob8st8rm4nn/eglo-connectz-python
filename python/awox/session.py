@@ -984,9 +984,26 @@ class AwoXMeshSession:
             lambda reply: reply[1], timeout=timeout,
         )
 
-    async def set_pir_settings(self, settings: pir.PirSettings) -> None:
+    async def set_pir_settings(self, settings: pir.PirSettings | pir.PirWritePart) -> None:
         """Send one unaddressed 0x11 PIR configuration. No device ACK is awaited."""
         await self.send(pir.pir_settings_set(settings))
+
+    async def read_pir_target_group(self, *, timeout: float = DEFAULT_REPLY_TIMEOUT) -> Result[int]:
+        """One firmware-derived local 0x10 read candidate; no target or source ID.
+
+        Caller selects the direct EPIR-Zm connection. Hardware validation
+        remains open. No implicit follow-up operations.
+        """
+        return await self._read(pir.pir_target_group_get(), 0x10,
+                                pir.parse_pir_target_group, timeout=timeout)
+
+    async def set_pir_target_group(self, group_address: int) -> None:
+        """One local 0x0F group write candidate; no tracked acknowledgement.
+
+        Firmware-derived, not hardware validated. The caller selects the
+        direct sensor connection and determines any follow-up operations.
+        """
+        await self.send(pir.pir_target_group_set(group_address))
 
     async def set_quiet_mode(self, destination: int, *, action: int, enabled: bool, parameter: int = 30) -> None:
         """Send one quiet-mode command. A 0x40 notification is not a correlated ACK.

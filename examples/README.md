@@ -10,7 +10,7 @@ Fill in the settings at the top of a local copy and run it with Python, for
 example `python examples/app_07_power.py`. Keep configured copies and cloud
 output private. See [Security](../SECURITY.md).
 
-Example 01 uses the standard library and a HomeControl account. Examples
+Example 01 uses the standard library and an AwoX Home Control account. Examples
 02–03 only need an ESPHome proxy. Example 04 runs offline. The remaining
 examples use a proxy and a mesh or factory login.
 
@@ -41,7 +41,7 @@ settings.
 | 16 | [`app_16_quiet_mode.py`](app_16_quiet_mode.py) | Send one explicitly configured Quiet Mode command |
 | 17 | [`app_17_scenes.py`](app_17_scenes.py) | Save red, change to blue, then recall red |
 | 18 | [`app_18_power_cut_mode.py`](app_18_power_cut_mode.py) | Read, write one selected power-cut mode, and read back |
-| 19 | [`app_19_pir_sensor.py`](app_19_pir_sensor.py) | Read PIR settings/light and write one chosen configuration; optional sequence alternative |
+| 19 | [`app_19_pir_sensor.py`](app_19_pir_sensor.py) | Read PIR settings/light and raw scene fields; optional byte-exact configuration edit and readback comparison / experimental target-group read |
 | 20 | [`app_20_sync_time_with_timezone.py`](app_20_sync_time_with_timezone.py) | Send 0x29 and 0x30 with one timestamp, about 250 ms apart |
 | 21 | [`app_21_timer.py`](app_21_timer.py) | Read, build one enabled 20-minute OFF timer, read back |
 | 22 | [`app_22_program.py`](app_22_program.py) | Read and replace a selected program slot (1 or 2) with a weekday 18:30 blue-light entry |
@@ -60,7 +60,7 @@ settings.
 | --- | --- |
 | 15 and 29 | Use a direct connection to read the target's group list. Example 15 connects directly to the lamp, replaces its whole list and controls the group. Example 29 writes back the observed list once and tracks the reply. It reads the list again after a matching reply arrives. |
 | 17 and 18 | Example 17 overwrites numbered scene slot 1. Example 18 changes the power-cut setting. Its custom scene is separate from numbered scenes. |
-| 19 and 20 | Example 19 connects directly to the PIR and sends one addressless settings write. Example 20 sends clock and timezone commands and requires sufficient MTU. See [Device time](../docs/ROUTINE_BEHAVIOR.md#clock-writes). |
+| 19 and 20 | Example 19 uses `PIR_MAC` to connect directly to the PIR in its manually enabled smartphone mode, read-only by default; optional one addressless settings write followed by one explicit readback and pure comparison. No supported lamp gateway for PIR luminosity is established. Example 20 sends clock and timezone commands and requires sufficient MTU. See [Device time](../docs/ROUTINE_BEHAVIOR.md#clock-writes). |
 | 21–25 | Each script replaces and enables a stored routine after a successful initial read. To disable it in the example, set `enabled=False` for each record in that routine. |
 | 26–28 | Connect directly. Examples 26 and 27 change mesh credentials and may assign a new mesh ID. Example 28 sends a mesh removal command. See [Provisioning](../docs/PROVISIONING.md) for the network key and factory login requirements. |
 

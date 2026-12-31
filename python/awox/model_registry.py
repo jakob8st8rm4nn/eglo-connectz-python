@@ -28,7 +28,7 @@ class AwoXModel:
 
     @property
     def friendly_name(self) -> str | None:
-        """Return the HomeControl 1.14.11 friendlyName for a registered model."""
+        """Return the AwoX Home Control 1.14.11 friendlyName for a registered model."""
         return _FRIENDLY_NAMES.get(self.name)
 
     @property

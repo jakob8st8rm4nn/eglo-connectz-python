@@ -417,7 +417,8 @@ where shown. No command is retried automatically.
 | `set_schedule_part()` | One 0x33 routine write | None | `None` after write; caller decides follow-up |
 | `set_presence_simulator()` | One 0x3B config write | Addressed 0x3B, routine 1 | `Result[PresenceSetResponse]` |
 | `write_presence_simulator()` | One 0x3B config write | None | `None` after write |
-| `set_pir_settings()` | One unaddressed 0x11 config write | None | `None` after write |
+| `set_pir_settings()` | One unaddressed 0x11 config write (PirSettings or PirWritePart) | None | `None` after write |
+| `set_pir_target_group()` | Experimental local 0x0F single-destination write; not lamp membership or provisioning | None | `None` after write |
 | `set_quiet_mode()` | One 0x40 write. See [Quiet Mode](LIGHTING_BEHAVIOR.md#quiet-mode) for the enable parameter. | None (0x40 notifications are not matched to individual writes) | `None` after write |
 | `set_time()` | One 0x30 clock write | None | `None` after write |
 | `set_time_with_timezone()` | One 0x29 time-rule write | 0x29 | `Result[Time29Ack]` |
@@ -437,6 +438,7 @@ where shown. No command is retried automatically.
 | `read_presence_simulator()` | One 0x3C routine 1 query | Addressed 0x3C matching routine | `Result[PresenceRead]` |
 | `read_pir_settings()` | One 0x12 query | Unaddressed 0x12 | `Result[PirSettings]` |
 | `read_pir_luminosity_raw()` | One 0x13 query | Unaddressed 0x13 | `Result[int]` (raw byte, not lux) |
+| `read_pir_target_group()` | Experimental local 0x10 single-destination read; not lamp membership | Unaddressed 0x10 | `Result[int]` (raw group) |
 | `read_pair_response()` | One Pair1914 characteristic read | GATT read, not a notification | Raw `bytes`; GATT failure propagates |
 
 For group backup and readback limitations, see [Mesh groups](MESH_GROUP_BEHAVIOR.md#direct-and-indirect-communication).
@@ -479,4 +481,13 @@ and execution of a light action are separate observations.
 
 - [Routine configuration editing and comparison](ROUTINE_BEHAVIOR.md#immutable-configuration-editing)
 - [Power-cut scene editing](LIGHTING_BEHAVIOR.md#editing-and-comparing-stored-scenes)
-- [PIR configuration editing](PIR_BEHAVIOR.md#editing-and-readback)
+- [PIR configuration editing and byte-exact comparison](PIR_BEHAVIOR.md#editing-and-readback)
+
+For byte-exact PIR writes, `PirWritePart.matches(readback)` compares all nine
+original settings bytes. It does not request the readback or replace the
+caller's successful-read and direct-device checks. PIR reads use individual
+reply windows; the local target-group and addressed settings/luminosity
+responses do not identify their source device or transaction. A successful
+readback is not proof of persistent flash storage or freshness beyond the
+correlation limits of the protocol. See [PIR requests and replies](PIR_BEHAVIOR.md#requests-and-replies)
+and [direct access versus lamp gateways](PIR_BEHAVIOR.md#direct-access-versus-lamp-gateways).

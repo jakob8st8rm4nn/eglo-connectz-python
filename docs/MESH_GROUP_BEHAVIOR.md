@@ -44,12 +44,19 @@ with a cloud service.
 
 Controller provisioning supports group destination configuration, including
 a single destination address for the EPIR-Zm. The actual use of this
-destination for sensor-triggered lighting commands is not established by
-the provisioning protocol.
+destination for sensor-triggered lighting commands is not verified by
+provisioning completion. Static EPIR-Zm firmware analysis identifies the
+same single stored destination in the native light-output path; actual
+radio behavior and persistence remain to be verified.
 
 Controller destinations are distinct from lamp membership lists. Assigning
 a lamp to a controller's destination determines which group commands the
 lamp can receive; it does not change the controller's configured destination.
+For the examined EPIR-Zm firmware there are separate local single-destination
+read/write handlers (0x10/0x0F), retained as
+[experimental PIR target-group commands](PIR_BEHAVIOR.md#single-target-group-firmware-derived-commands).
+They are not aliases for 0x08/0x0C lamp membership or a replacement for
+provisioning. Their exact BLE request/response behavior is not confirmed.
 
 A positive group-write acknowledgement from a controller does not establish
 that its button destinations changed. A controller's group-read reply is not

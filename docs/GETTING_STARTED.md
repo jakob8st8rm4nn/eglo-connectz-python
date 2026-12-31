@@ -14,7 +14,7 @@ For a local Linux Bluetooth adapter, install with
 You need the mesh name and password, plus the Bluetooth MAC and mesh ID of each
 lamp you want to address. For ESPHome, also prepare the proxy host and its API
 encryption key if enabled. [Example 01](../examples/app_01_cloud_account_read.py)
-can read available HomeControl account records separately from the library.
+can read available AwoX Home Control account records separately from the library.
 Keep its output private because some fields identify accounts and devices.
 
 [Example 02](../examples/app_02_bluetooth_discovery.py) discovers devices and

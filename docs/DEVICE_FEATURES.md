@@ -52,8 +52,17 @@ temperature depends on the device.
 
 The registered `EPIR-Zm` model has friendly name `EGLO Zigbee PIR Sensor`
 and descriptor code `20 58` (descriptor byte order). Its configuration
-operations are described in [PIR configuration and luminosity](PIR_BEHAVIOR.md).
-Model registration does not establish support for unimplemented event streams.
+operations are described in [PIR configuration and luminosity](PIR_BEHAVIOR.md). The
+firmware-derived single-target-group operations and raw advertisement byte
+are experimental; no native BLE motion status or battery percentage is
+exposed.
+The byte-exact write container and static firmware unit conversions are
+separate from the original APK codec. Only white and RGB scene execution
+is established by the examined firmware, with constant full RGB saturation.
+This does not change the generic APK codec or impose an automatic model gate.
+The legacy `EPIRm` is not this profile. Native Zigbee occupancy/illuminance
+paths are not evidence of a BLE event stream or general lamp gateway.
+See [model scope and firmware findings](PIR_BEHAVIOR.md#model-and-evidence-scope).
 
 ## Feature documentation
 

@@ -5,8 +5,24 @@ EGLO connect.z devices over Bluetooth through ESPHome proxies or a local Linux
 adapter. It provides typed commands, low-level frame builders and decoders for
 replies and advertisements.
 
-The implementation is based on protocol analysis of AwoX HomeControl Android
-1.14.10 and 1.14.11. Device features vary by model. The project is independent of
+The implementation is based on protocol analysis of AwoX Home Control Android
+1.14.10 and 1.14.11, with additional PIR findings from APK 1.14.12 and the
+EPIR-Zm firmware.
+
+Use a direct connection to the EPIR-Zm sensor in smartphone mode to read
+its configuration and last stored luminosity value. With `PirWritePart`,
+you can edit individual fields while preserving the other bytes and compare
+all nine settings bytes with an explicit readback.
+
+[Example 19](examples/app_19_pir_sensor.py) reads settings and luminosity
+by default. It also shows how to opt in to a configuration change and
+verify the readback. The target-group commands and the raw battery-related
+advertisement byte are experimental. PIR behavior still requires hardware
+validation. See [PIR configuration and luminosity](docs/PIR_BEHAVIOR.md)
+for the firmware evidence and limitations. The library exposes neither
+native BLE motion events nor a battery percentage.
+
+Device features vary by model. The project is independent of
 AwoX, EGLO and ESPHome. Legacy Telink and firmware updates are outside its scope.
 
 ## Installation

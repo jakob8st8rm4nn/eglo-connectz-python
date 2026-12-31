@@ -314,6 +314,10 @@ receiving lamps. Ordinary lamp group writes are separate; see
 [Mesh groups](MESH_GROUP_BEHAVIOR.md). PIR settings and raw luminosity are
 independent protocol operations, not part of `provision()`; see
 [PIR configuration and luminosity](PIR_BEHAVIOR.md).
+The separate firmware-derived [PIR target-group candidates](PIR_BEHAVIOR.md#single-target-group-firmware-derived-commands)
+access the stored single destination without a provisioning sequence.
+They are experimental, not invoked by provisioning or normal lamp group
+operations, and are not an automatic fallback for either.
 
 ### Initial group acknowledgement
 
@@ -323,7 +327,10 @@ general `set_mesh_groups(current_id, initial_groups)` session operation on
 the direct connection before calling `provision()` with `groups=None`. This sends the
 list only once. The result indicates the device's write status, not verified
 lamp membership or controller slot persistence. At address zero use the
-explicit factory scope described below.
+explicit factory scope described below. This list-write path applies only
+when the relevant profile uses 0x0C. It is not a means to verify or change
+the EPIR-Zm single destination in 0x03; for that stored field the separate
+experimental direct 0x10/0x0F commands are described in [PIR target groups](PIR_BEHAVIOR.md#single-target-group-firmware-derived-commands).
 
 ## Response handling
 

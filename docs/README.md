@@ -10,7 +10,7 @@ pages explain results, response handling and transport boundaries.
 - [Model-specific protocol features](DEVICE_FEATURES.md): registered model descriptors, lookup helpers and feature navigation.
 - [Protocol format](PROTOCOL_FORMAT.md): GATT characteristics, login, frames and notifications.
 - [Lighting behavior](LIGHTING_BEHAVIOR.md): immediate light controls, effects, scenes and power return.
-- [PIR configuration and luminosity](PIR_BEHAVIOR.md): sensor settings, packed scenes and readback.
+- [PIR configuration and luminosity](PIR_BEHAVIOR.md): sensor settings, raw scene decoding, luminosity, experimental single-destination commands and firmware/transport limits.
 - [Mesh groups](MESH_GROUP_BEHAVIOR.md): membership validation, reads, writes and acknowledgement boundaries.
 - [Scheduled routines](ROUTINE_BEHAVIOR.md): routine packet formats, timer, programs, nightlight, dawn, presence and device time.
 - [Provisioning and removal](PROVISIONING.md): factory login and direct-device setup.

@@ -222,6 +222,27 @@ class AdvertisementRecord:
         return self.manufacturer is not None and self.manufacturer[:2] == APPLE_VENDOR
 
     @property
+    def epir_zm_battery_candidate_raw(self) -> int | None:
+        """Unconfirmed raw battery-related byte of the examined EPIR-Zm layout.
+
+        Firmware 3.0.2_1610 / HW 4.64 writes AD offset 18, i.e. raw
+        manufacturer offset 16 including the company ID. Require the exact
+        29-byte layout and matching advertised model/version bytes (not
+        proof of the actual firmware build). No percentage, validity range,
+        age, or device state is inferred. Merged proxy data may be stale.
+        """
+        raw = self.manufacturer
+        if (
+            raw is not None
+            and len(raw) == 29
+            and raw[:4] == b"\x60\x01\x58\x20"
+            and raw[8:11] == b"\x03\x00\x02"
+            and raw[13:15] == b"\x04\x40"
+        ):
+            return raw[16]
+        return None
+
+    @property
     def mesh_address_unsigned(self) -> int | None:
         """Unsigned mesh ID, or None when the advertisement has no mesh address."""
         return None if self.mesh_address is None else self.mesh_address & 0xFFFF

@@ -1,4 +1,4 @@
-"""AwoX HomeControl Bluetooth protocol building blocks. Importing performs no I/O."""
+"""AwoX Home Control Bluetooth protocol building blocks. Importing performs no I/O."""
 
 from ._validation import (
     MAX_LAMP_GROUPS, is_valid_group_address, is_valid_unicast_mesh_id,
@@ -52,7 +52,12 @@ from .schedule import (
     schedule_routine_ids,
 )
 from .presence import PresenceRead, PresenceWritePart, PresenceSetResponse
-from .pir import PirSettings, SceneConfig
+from .pir import (
+    PirSettings, SceneConfig, PirWritePart, PirSceneFields, pir_scene_with_changes,
+    PIR_TIMEOUT_STEP_SECONDS, PIR_TIMEOUT_MAX_SECONDS, pir_timeout_seconds,
+    pir_timeout_raw, epir_zm_temperature_mired, epir_zm_temperature_raw,
+    epir_zm_brightness_percent, epir_zm_brightness_raw, epir_zm_illuminance_zcl,
+)
 from .clock import Time29Ack, parse_time29_ack
 from .timezone_rule import (
     AndroidTransitionRule,

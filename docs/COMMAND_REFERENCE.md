@@ -42,6 +42,7 @@ Raw receipt and send-only operations are also available; see [Provisioning](PROV
 | `read_nightlight(self, destination, *, timeout: 'float' = 15.0)` | Read-only 0x35 routines 5 and (if valid first reply) 6. |
 | `read_pair_response(self)` | Read the current connection's Pair1914 response. |
 | `read_pir_luminosity_raw(self, destination, *, timeout=15.0)` | 0x13 addressed query; returns `Result[int]` (raw 0..255, not lux). |
+| `read_pir_target_group(self, *, timeout=15.0)` | One firmware-derived local 0x10 candidate; Result[int]. Not hardware validated. |
 | `read_pir_settings(self, destination, *, timeout=15.0)` | 0x12 addressed query; reply has no source address or request ID. |
 | `read_power_cut_mode(self, destination, *, timeout=15.0)` | Read a stored configuration on this *current* mesh connection. |
 | `read_presence_simulator(self, destination, *, timeout=15.0)` | Read-only 0x3C presence simulator, routine 1, once. |
@@ -68,7 +69,8 @@ Raw receipt and send-only operations are also available; see [Provisioning](PROV
 | `set_network_key(self, key)` | Send one encoded network-key frame. |
 | `set_network_parameters(self, settings)` | Send the network parameter frame from ProvisioningSettings. |
 | `set_nightlight(self, destination, start, end, *, timeout: 'float' = 15.0)` | Write routines 5/6; ONLY continue on the device's 0x99 reply. |
-| `set_pir_settings(self, settings)` | Send one unaddressed 0x11 PIR configuration. No device ACK is awaited. |
+| `set_pir_settings(self, settings)` | Send one unaddressed 0x11; accepts PirSettings or byte-exact PirWritePart. No tracked ACK. |
+| `set_pir_target_group(self, group_address)` | One firmware-derived local 0x0F group LE16 write candidate; no tracked ACK. Not hardware validated. |
 | `set_power_cut_mode(self, destination, mode, scene=None, *, timeout: 'float' = 15.0) -> 'Result[power_cut.PowerCutSetResponse]'` | Write 0x42, await the matching ACK and return its decoded result. |
 | `set_presence_simulator(self, destination, settings, *, timeout: 'float' = 15.0) -> 'Result[presence.PresenceSetResponse]'` | One original 0x3B configuration write; no automatic recovery. |
 | `set_program(self, destination, settings, *, slot: int = 1, timeout: 'float' = 15.0)` | Write one program slot (0x33, routine 3 or 4) and await its ACK. |
@@ -98,8 +100,8 @@ Missing or expired observations return `None`. Use
 | `read_dawn_simulator(self, *, timeout: 'float' = 15.0)` | Read-only 0x35 routines 7 and (if valid first reply) 8. |
 | `read_mesh_groups(self, *, timeout=15.0)` | Read group membership with one addressed 0x08 query. Use a direct connection for backups or before writing membership back. |
 | `read_nightlight(self, *, timeout: 'float' = 15.0)` | Read-only 0x35 routines 5 and (if valid first reply) 6. |
-| `read_pir_luminosity_raw(self, *, timeout: 'float' = 15.0)` | Read the raw PIR luminosity value (0..255), not lux. |
-| `read_pir_settings(self, *, timeout: 'float' = 15.0)` | Read PIR settings for this lamp; the protocol reply has no device address. |
+| `read_pir_luminosity_raw(self, *, timeout: 'float' = 15.0)` | Compatibility wrapper for the last raw PIR luminosity level (0..255), not lux; direct PIR connection required. |
+| `read_pir_settings(self, *, timeout: 'float' = 15.0)` | Compatibility wrapper for an addressed PIR read; use the intended direct PIR connection, not a lamp gateway. |
 | `read_power_cut_mode(self, *, timeout=15.0)` | Read the stored power-cut mode, without changing the setting. |
 | `read_presence_simulator(self, *, timeout=15.0)` | Read-only 0x3C presence simulator, routine 1, once. |
 | `read_program(self, *, slot: int = 1, timeout: 'float' = 15.0)` | Read one program slot (0x35, routine 3 or 4). |
@@ -372,9 +374,13 @@ See [Presence settings](ROUTINE_BEHAVIOR.md#presence-settings-14-bytes).
 
 ## pir
 
-See [PIR configuration and luminosity](PIR_BEHAVIOR.md).
+See [PIR configuration and luminosity](PIR_BEHAVIOR.md), including the
+[direct connection requirements](PIR_BEHAVIOR.md#requests-and-replies).
+The nominal timer constants `PIR_TIMEOUT_STEP_SECONDS` (10) and
+`PIR_TIMEOUT_MAX_SECONDS` (2550) are also public.
 
-`PirSettings.matches(readback)` compares the encoded settings with the nine original readback bytes in `raw_settings`.
+`PirSettings.matches(readback)` compares the APK-encoded settings with the nine original readback bytes in `raw_settings`.
+`PirWritePart.matches(readback)` instead compares all nine exact write bytes against those same original bytes, without re-encoding or I/O. The caller checks read success and device association.
 
 | Function | Meaning |
 | --- | --- |
@@ -382,7 +388,19 @@ See [PIR configuration and luminosity](PIR_BEHAVIOR.md).
 | `encode_scene(config: 'SceneConfig', *, schedule: 'bool' = False) -> 'bytes'` | Encode a three-byte scene; schedule mode limits encoding to white and HSV. |
 | `pir_luminosity_get(destination: 'int') -> 'ExtendedCommand'` | 13 + destination LE16; reply is a raw byte, not lux. |
 | `pir_settings_get(destination: 'int') -> 'ExtendedCommand'` | 12 + destination LE16; no settings are changed. |
-| `pir_settings_set(settings: 'PirSettings') -> 'ExtendedCommand'` | one unaddressed 11 + nine PIR configuration bytes. |
+| `pir_settings_set(settings)` | One unaddressed 11 + nine PIR configuration bytes, typed or byte-exact. |
+| `PirWritePart(settings)` / `from_read(reading)` / `with_changes(...)` | Pure nine-byte write container; omitted fields preserved. |
+| `PirWritePart.matches(readback: PirSettings \| None) -> bool` | Pure exact nine-byte comparison. False without original read bytes; no normalization or I/O. |
+| `PirSceneFields(mode, fields)` | Immutable raw scene view with decoded packed field properties; not APK slider values. |
+| `PirSettings.nightlight_wire` / `motion_wire` | Raw scene views from original read bytes, or None for new/edited settings. |
+| `PirWritePart.nightlight_wire` / `motion_wire` | Raw scene views from the exact write bytes. |
+| `pir_scene_with_changes(mode, scene_fields, **fields)` | Lossless raw field edits on a three-byte scene. |
+| `AdvertisementRecord.epir_zm_battery_candidate_raw` | Experimental raw byte in matching EPIR-Zm advertisement layout; None elsewhere, not battery percentage (see [Advertisement API](ADVERTISEMENT_API.md#experimental-epir-zm-advertisement-field)). |
+| `pir_target_group_get()`, `pir_target_group_set(group_address)`, `parse_pir_target_group(reply)` | Firmware-derived local 0x10/0x0F wire candidates, raw uint16 group. |
+| `pir_timeout_seconds(raw)`, `pir_timeout_raw(seconds)` | Nominal duration conversion; raw zero unresolved. |
+| `epir_zm_temperature_mired(raw)`, `epir_zm_temperature_raw(mired)` | Nominal white temperature wire conversion. |
+| `epir_zm_brightness_percent(mode, raw)`, `epir_zm_brightness_raw(mode, percent)` | Regular nominal firmware level conversion. |
+| `epir_zm_illuminance_zcl(raw)` | Known firmware ZCL table, invalid sentinel 0xFFFF. |
 
 ## clock
 

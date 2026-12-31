@@ -132,6 +132,31 @@ fields appeared together in one advertisement.
 latest observation per address until drained, without doing Bluetooth I/O,
 running a timer, or guaranteeing traversal order.
 
+### Experimental EPIR-Zm advertisement field
+
+`AdvertisementRecord.epir_zm_battery_candidate_raw` returns the raw
+unsigned byte (0..255, not a validated percentage) at manufacturer offset 16,
+including the company ID. It returns None for other layouts. The guard
+requires exactly 29 manufacturer bytes, company/model prefix
+`60 01 58 20`, firmware bytes `03 00 02` at 8..10 and hardware bytes
+`04 40` at 13..14, matching the examined firmware template. It does not
+accept scanner-normalized or model-masked layouts as substitutes.
+For Bleak the corresponding company 0x0160 payload offset is 14; for the
+original 31-byte AD template it is offset 18.
+
+Static evidence: EPIR-Zm HW 4.64 / FW 3.0.2_1610, APK 1.14.12, template at
+file offset 0x2CE4C, update path 0x87CC–87E0 from RAM 0x844ABC.
+The raw byte is distinct from the provisioning byte at manufacturer offset 15.
+The static producer at 0x7BB4–7C18 uses an ADC-like, voltage-dependent input,
+a factor 4.36 and thresholds 3400/4384, with a value apparently scaled toward
+1..100, stored at 0x844ABC before advertising. This is a strong battery-related
+candidate, not a measured voltage or charge percentage. Exact units, scaling,
+validity, update cadence and battery characteristics remain unverified.
+The advertised version does not identify a firmware build or prove the origin,
+validity or freshness of an observation. Neither a charge percentage nor
+motion, battery availability, reporting behavior or a validity sentinel is
+inferred. No BLE I/O or polling is performed.
+
 ## Connected mesh status
 
 `parse_status_variant()` decodes raw `0x80` and `0x82` notifications.
